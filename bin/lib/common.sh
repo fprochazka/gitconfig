@@ -460,6 +460,60 @@ get_worktree_branches() {
     git worktree list --porcelain | grep '^branch refs/heads/' | sed 's|^branch refs/heads/||'
 }
 
+# Print when a checkout (the main one or a linked worktree) was last touched
+# through git, as epoch seconds: the newest of its HEAD commit's committer date,
+# its newest HEAD reflog entry, its index mtime, and the newest mtime among its
+# non-ignored files (tracked and untracked, symlinks not followed). Claude session
+# activity is not included, see claude_last_activity_for_path. Returns non-zero
+# when any of them cannot be read (no HEAD commit included); callers must treat
+# that as touched just now. Writes nothing: git status would refresh the index
+# and so move its mtime, this runs with GIT_OPTIONAL_LOCKS=0 and no status.
+# Usage: checkout_last_touched <checkout_dir>
+checkout_last_touched() {
+    local dir="$1" newest=0 value index_file reflog files_file
+    [[ -d "$dir" ]] || return 1
+
+    value=$(GIT_OPTIONAL_LOCKS=0 git -C "$dir" log -1 --format=%ct HEAD 2>/dev/null) || return 1
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    newest=$value
+
+    # %gd with --date=unix is "HEAD@{<epoch>}", the time of the reflog entry itself
+    reflog=$(GIT_OPTIONAL_LOCKS=0 git -C "$dir" reflog -1 --date=unix --format=%gd HEAD 2>/dev/null) || return 1
+    if [[ -n "$reflog" ]]; then
+        value="${reflog##*@\{}"
+        value="${value%\}}"
+        [[ "$value" =~ ^[0-9]+$ ]] || return 1
+        if (( value > newest )); then newest=$value; fi
+    fi
+
+    index_file=$(git -C "$dir" rev-parse --path-format=absolute --git-path index 2>/dev/null) || return 1
+    if [[ -e "$index_file" ]]; then
+        value=$(stat -c '%Y' -- "$index_file") || return 1
+        if (( value > newest )); then newest=$value; fi
+    fi
+
+    local errors_file
+    make_temp_file files_file || return 1
+    make_temp_file errors_file || return 1
+    # git ls-files exits 0 when it cannot read a .gitignore or a directory and only
+    # warns, so anything it prints to stderr counts as a failure
+    LC_ALL=C GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files -z --cached --others --exclude-standard > "$files_file" 2> "$errors_file" || return 1
+    [[ ! -s "$errors_file" ]] || return 1
+    # A tracked file deleted from the work tree (or below a deleted or replaced
+    # directory) has nothing to stat: stat reports it, goes on with the rest and
+    # exits non-zero. Those are the only errors allowed; any other (permission
+    # denied, ...) is a read failure.
+    value=$({ (cd -- "$dir" && LC_ALL=C xargs -0 -r stat -c '%Y' -- < "$files_file") 2> "$errors_file" || true; } \
+        | awk 'BEGIN { max = 0 } { if ($1 > max) max = $1 } END { print max }')
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    if grep -q -v -E ': (No such file or directory|Not a directory)$' "$errors_file"; then
+        return 1
+    fi
+    if (( value > newest )); then newest=$value; fi
+
+    echo "$newest"
+}
+
 #
 # Repository discovery
 #

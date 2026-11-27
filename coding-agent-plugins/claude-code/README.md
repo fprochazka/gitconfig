@@ -17,6 +17,6 @@ claude plugin install fprochazka-gitconfig@fprochazka-gitconfig --scope user
 
 ## Skills
 
-- `git-worktrees-and-issues`: `git wt`, `git issue-branch` and `git wt-cleanup` instead of `git worktree add`, `git worktree remove` and the EnterWorktree tool. An agent cleans up its own worktree with `git -C <worktree> wt-cleanup --yes-safe`.
+- `git-worktrees-and-issues`: `git wt`, `git issue-branch` and `git wt-cleanup` instead of `git worktree add`, `git worktree remove` and the EnterWorktree tool. An agent cleans up its own worktree with `git -C <worktree> wt-cleanup --yes-safe`. `git wt-clean-builds` lists the ignored build output of checkouts nobody touched for a while, and removes it with `--apply`.
 - `git-config-traps`: the defaults of this gitconfig that broke agents in past sessions: patches without `a/` and `b/` prefixes, rebases that move backup branches, disabled commit signing, and globally ignored files.
 - `git-libs-clone`: `git libs-clone` for reading third-party sources from one shared clone under `~/devel/libs/` instead of a fresh clone in `/tmp`.

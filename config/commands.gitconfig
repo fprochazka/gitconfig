@@ -82,3 +82,4 @@
 	# worktree management
 	wt = !~/.config/gitconfig/bin/git-worktree-checkout
 	wt-cleanup = !~/.config/gitconfig/bin/git-worktree-cleanup
+	wt-clean-builds = !~/.config/gitconfig/bin/git-worktree-clean-builds

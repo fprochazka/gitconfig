@@ -1,0 +1,581 @@
+#!/usr/bin/env bash
+#
+# git-worktree-clean-builds - Remove ignored build output from checkouts nobody touched for a while
+#
+# Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--apply] [-q]
+#
+# Removes directories named like build output (node_modules, build, target,
+# .gradle, dist, .venv) that git ignores and that hold no tracked file, from the
+# current checkout or, with --all-worktrees, from the main checkout and every
+# linked worktree of the repository, but only from those nobody touched for
+# --stale-days days. Dry run unless --apply.
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/common.sh"
+
+# Run as a git alias from inside a worktree, git may export GIT_DIR and friends,
+# which would override repository discovery in every `git -C <other checkout>` call
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+
+# Reading status must never refresh an index: its mtime is one of the staleness signals
+export GIT_OPTIONAL_LOCKS=0
+
+# Directory names that count as build output. A directory is removed only when
+# git ignores it and it holds no tracked file, whatever its name.
+readonly BUILD_DIR_NAMES=(node_modules build target .gradle dist .venv)
+
+STALE_DAYS=30
+ALL_WORKTREES=false
+QUIET=false
+# Read by safe_rm_rf: nothing is deleted unless --apply
+DRY_RUN=true
+
+show_help() {
+    cat << 'EOF'
+Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--apply] [-q]
+
+Remove build output from checkouts nobody touched for a while, so that disk space
+comes back without touching any work. Only directories named node_modules, build,
+target, .gradle, dist or .venv go, at any depth, and only when git ignores them
+and they hold no tracked file. Dependency caches outside the checkout (~/.m2,
+~/.gradle, ~/.npm, the uv cache) are never touched, so a rebuild stays fast.
+Nothing runs `gradlew clean` or `mvn clean`: removing the ignored directories
+does the same without a build tool or the network.
+
+A checkout (the main one or a linked worktree) is stale when the newest of these
+is older than --stale-days: its HEAD commit's committer date, its newest HEAD
+reflog entry, its index mtime, the newest mtime among its non-ignored files, and
+the last Claude Code session activity in it or below it. A signal that cannot be
+read counts as touched just now. A checkout that is the working directory, the
+launch directory or the git worktree root of a running Claude Code session (by
+`cc-session-tools list-active`) is skipped; without cc-session-tools only the
+transcript check applies, with a warning. Uncommitted changes do not matter,
+since only ignored directories are removed.
+
+Never removed: a directory that is tracked or holds a tracked file, one that
+lies inside another ignored directory (vendor/<package>/build is that package's
+source, not build output), one that holds a git repository (.git) anywhere inside,
+one with a mount at or below it,
+anything inside a nested repository, submodule or other worktree, and anything in
+a checkout whose work tree is not the directory git lists it at (core.worktree),
+or which is your home directory or one of its ancestors. Every removal goes
+through safe_rm_rf with the checkout as the allowed parent.
+
+A directory you cannot delete completely (typically files a container wrote as
+root) is checked before anything in it is touched, and skipped instead of being
+left half-removed: it is listed as "skipped ... (needs root)" even with -q, with
+the sudo chown (and chmod) command that would hand it back so a later run can
+remove it.
+That command is only printed, never run.
+
+Options:
+    --stale-days N      Days without any touch before a checkout counts as stale
+                        (default: 30)
+    --all-worktrees     Clean the main checkout and every linked worktree of the
+                        repository, not just the checkout this runs in
+    --apply             Remove the directories; without it, only print what
+                        would be removed and how much space it would free
+    -q, --quiet         Print only the checkouts with something to remove, the
+                        warnings and the total
+    -h, --help          Show this help
+
+Examples:
+    git wt-clean-builds                                  # What would go here
+    git wt-clean-builds --all-worktrees --stale-days 3   # ... in every worktree
+    git wt-clean-builds --all-worktrees --apply          # Remove it
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        --stale-days)
+            [[ $# -ge 2 ]] || die "--stale-days needs a number of days"
+            STALE_DAYS="$2"
+            shift 2
+            ;;
+        --stale-days=*)
+            STALE_DAYS="${1#--stale-days=}"
+            shift
+            ;;
+        --all-worktrees)
+            ALL_WORKTREES=true
+            shift
+            ;;
+        --apply)
+            DRY_RUN=false
+            shift
+            ;;
+        -q|--quiet)
+            QUIET=true
+            shift
+            ;;
+        *)
+            die "Unknown option: $1 (see --help)"
+            ;;
+    esac
+done
+
+[[ "$STALE_DAYS" =~ ^[0-9]+$ && "$STALE_DAYS" -ge 1 ]] || die "--stale-days must be a whole number of days, at least 1: $STALE_DAYS"
+
+require_git_repo
+
+NOW=$(date +%s)
+CUTOFF=$(( NOW - STALE_DAYS * 86400 ))
+
+# Paths are printed with printf '%s', never echo -e, so a backslash in a path stays
+# literal; the colors are turned into their escape bytes once, here
+BOLD=$(printf '%b' "$COLOR_BOLD")
+DIM=$(printf '%b' "$COLOR_DIM")
+RESET=$(printf '%b' "$COLOR_RESET")
+
+info() {
+    [[ "$QUIET" == true ]] || printf '%s\n' "$*"
+}
+
+human_size() {
+    numfmt --to=iec --suffix=B -- "$1" 2>/dev/null || echo "${1}B"
+}
+
+format_epoch() {
+    date -d "@$1" '+%F %H:%M'
+}
+
+#
+# Checkouts of this repository
+#
+
+# Every checkout of the repository from `git worktree list` (the main one first),
+# with its state: "ok", "bare", "locked" or "prunable"
+ALL_CHECKOUTS=()
+ALL_CHECKOUT_STATES=()
+load_checkouts() {
+    local entry path="" state="ok"
+    while IFS= read -r -d '' entry; do
+        case "$entry" in
+            "worktree "*)
+                path="${entry#worktree }"
+                state="ok"
+                ;;
+            bare) state="bare" ;;
+            locked|"locked "*) [[ "$state" != ok ]] || state="locked" ;;
+            prunable|"prunable "*) state="prunable" ;;
+            "")
+                if [[ -n "$path" ]]; then
+                    ALL_CHECKOUTS+=("$path")
+                    ALL_CHECKOUT_STATES+=("$state")
+                fi
+                path=""
+                ;;
+        esac
+    done < <(git worktree list --porcelain -z)
+    if [[ -n "$path" ]]; then
+        ALL_CHECKOUTS+=("$path")
+        ALL_CHECKOUT_STATES+=("$state")
+    fi
+    [[ ${#ALL_CHECKOUTS[@]} -gt 0 ]] || die "git worktree list shows no checkout"
+}
+
+#
+# Running Claude Code sessions
+#
+
+# Directories running sessions work in (cwd, launch cwd, git worktree root), resolved
+SESSION_PATHS=()
+load_session_paths() {
+    if ! command -v cc-session-tools > /dev/null 2>&1; then
+        warn "cc-session-tools not found: cannot see running Claude Code sessions, only their transcripts are checked"
+        return 0
+    fi
+    local json paths path
+    json=$(cc-session-tools list-active --json) || die "cc-session-tools list-active failed; refusing to guess which checkouts running sessions use"
+    paths=$(jq -r '.[] | (.cwd, .launch_cwd, .git_worktree_root) | select(type == "string" and . != "")' <<< "$json") \
+        || die "Cannot read the output of cc-session-tools list-active; refusing to guess which checkouts running sessions use"
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        SESSION_PATHS+=("$(realpath -m -- "$path")")
+    done <<< "$paths"
+}
+
+# True when a running session works in this checkout: one of its directories is
+# the checkout or lies below it, and no other checkout of the repository nested
+# inside this one (a worktree under .worktrees/) contains it more closely
+# Usage: checkout_in_use <resolved_checkout>
+checkout_in_use() {
+    local checkout="$1" session_path other other_resolved deepest
+    [[ ${#SESSION_PATHS[@]} -gt 0 ]] || return 1
+    for session_path in "${SESSION_PATHS[@]}"; do
+        [[ "$session_path" == "$checkout" || "$session_path" == "${checkout}/"* ]] || continue
+        deepest="$checkout"
+        for other in "${ALL_CHECKOUTS[@]}"; do
+            other_resolved=$(realpath -m -- "$other")
+            if [[ ${#other_resolved} -gt ${#deepest} ]] \
+                && [[ "$session_path" == "$other_resolved" || "$session_path" == "${other_resolved}/"* ]]; then
+                deepest="$other_resolved"
+            fi
+        done
+        [[ "$deepest" != "$checkout" ]] || return 0
+    done
+    return 1
+}
+
+#
+# Build output in one checkout
+#
+
+# Find the build output directories of a checkout. Fills REMOVABLE with the ones
+# to remove and KEPT_NOTES with why an ignored one stays. Returns non-zero when the tree
+# cannot be searched completely, so the caller skips the checkout.
+REMOVABLE=()
+KEPT_NOTES=()
+# Dirs that would be removed but that this user cannot delete (needs-root), and the
+# command that would hand them back so a later run can remove them. Printed even with -q.
+SKIPPED_NOTES=()
+SUDO_HINTS=()
+find_removable() {
+    local checkout="$1"
+    REMOVABLE=()
+    KEPT_NOTES=()
+    SKIPPED_NOTES=()
+    SUDO_HINTS=()
+
+    local -a find_names=(-name .git)
+    local name
+    for name in "${BUILD_DIR_NAMES[@]}"; do
+        find_names+=(-o -name "$name")
+    done
+
+    local -a queue=("$checkout") nested_roots=()
+    local found_file dir entry
+    make_temp_file found_file || return 1
+    while [[ ${#queue[@]} -gt 0 ]]; do
+        dir="${queue[0]}"
+        queue=("${queue[@]:1}")
+        # Stops at every .git entry and every build-output name, never follows symlinks
+        # or leaves the file system; a directory it cannot read fails the whole checkout
+        find -P "$dir" -mindepth 1 -xdev \( "${find_names[@]}" \) -prune -print0 > "$found_file" 2>/dev/null || return 1
+
+        local -a found=()
+        mapfile -d '' -t found < "$found_file"
+        local -a new_candidates=()
+        for entry in "${found[@]}"; do
+            if [[ "$(basename -- "$entry")" == .git ]]; then
+                [[ "$(dirname -- "$entry")" == "$checkout" ]] || nested_roots+=("$(dirname -- "$entry")")
+            elif [[ -d "$entry" && ! -L "$entry" ]]; then
+                new_candidates+=("$entry")
+            fi
+        done
+
+        local candidate root inside rel reason
+        for candidate in "${new_candidates[@]}"; do
+            inside=false
+            for root in "${nested_roots[@]}"; do
+                if [[ "$candidate" == "${root}/"* ]]; then
+                    inside=true
+                    break
+                fi
+            done
+            [[ "$inside" == false ]] || continue
+
+            rel="${candidate#"${checkout}/"}"
+            reason=$(removal_refusal "$checkout" "$rel")
+            case "$reason" in
+                "")
+                    REMOVABLE+=("$candidate")
+                    ;;
+                not-ignored|tracked)
+                    # A source directory that happens to have this name; look inside it
+                    queue+=("$candidate")
+                    ;;
+                inside-ignored:*)
+                    # Part of an ignored tree that is not build output itself (vendor/,
+                    # a dependency's own build/ dir): neither removed nor searched further
+                    KEPT_NOTES+=("  ${DIM}kept${RESET} ${rel}/ (inside ignored ${reason#inside-ignored:}/)")
+                    ;;
+                needs-root:*)
+                    SKIPPED_NOTES+=("  skipped ${checkout}/${rel}/ (needs root: ${reason#needs-root: })")
+                    SUDO_HINTS+=("  sudo chown -R $(id -un): -- $(printf '%q' "${checkout}/${rel}") && chmod -R u+rwX -- $(printf '%q' "${checkout}/${rel}")")
+                    ;;
+                *)
+                    KEPT_NOTES+=("  ${DIM}kept${RESET} ${rel}/ (${reason})")
+                    ;;
+            esac
+        done
+    done
+
+    # A nested repository found later in the search (inside a source dir named
+    # build) may contain a candidate found earlier; drop those
+    local -a kept=()
+    local candidate root inside
+    for candidate in "${REMOVABLE[@]}"; do
+        inside=false
+        for root in "${nested_roots[@]}"; do
+            if [[ "$candidate" == "${root}/"* ]]; then
+                inside=true
+                break
+            fi
+        done
+        [[ "$inside" == true ]] || kept+=("$candidate")
+    done
+    REMOVABLE=("${kept[@]}")
+}
+
+# Print why a build-output directory must stay, or nothing when it may go:
+# "not-ignored", "tracked", "inside-ignored:<ancestor>", "needs-root: <why>", or a reason to show
+# Usage: removal_refusal <checkout> <relative_dir>
+removal_refusal() {
+    local checkout="$1" rel="$2" status=0 tracked inner mounts
+    # safe_rm_rf refuses such a path; report the directory as kept instead of failed
+    if [[ "$rel" == *$'\n'* ]]; then
+        echo "its path holds a newline"
+        return 0
+    fi
+    git -C "$checkout" check-ignore -q -- "$rel" 2>/dev/null || status=$?
+    case "$status" in
+        0) ;;
+        1) echo "not-ignored"; return 0 ;;
+        *) echo "git check-ignore failed"; return 0 ;;
+    esac
+
+    # Only a directory that is itself the ignored entry counts. One whose parent is ignored
+    # too lies inside some other ignored tree, such as vendor/ of a PHP project, where
+    # vendor/<package>/build is that package's own source, not build output of this checkout.
+    # --no-index: matched by the ignore rules alone, so a force-added tracked file in vendor/
+    # cannot make vendor/<package> look not ignored. A tracked dir that a pattern matches is
+    # then skipped too, which errs on the safe side.
+    local parent ancestor=""
+    parent=$(dirname -- "$rel")
+    while [[ "$parent" != "." ]]; do
+        status=0
+        git -C "$checkout" check-ignore --no-index -q -- "$parent" 2>/dev/null || status=$?
+        case "$status" in
+            0) ancestor="$parent" ;;
+            1) ;;
+            *) echo "git check-ignore failed"; return 0 ;;
+        esac
+        parent=$(dirname -- "$parent")
+    done
+    if [[ -n "$ancestor" ]]; then
+        echo "inside-ignored:${ancestor}"
+        return 0
+    fi
+
+    if ! tracked=$(GIT_LITERAL_PATHSPECS=1 git -C "$checkout" ls-files -- "${rel}/" 2>/dev/null); then
+        echo "git ls-files failed"
+        return 0
+    fi
+    if [[ -n "$tracked" ]]; then
+        echo "tracked"
+        return 0
+    fi
+
+    if ! inner=$(find -P "${checkout}/${rel}" -xdev -name .git -print -quit 2>/dev/null); then
+        # A dir inside that you cannot read or search hides what is in it, so nothing can be
+        # checked or deleted there without its owner
+        echo "needs-root: $(unreadable_summary "${checkout}/${rel}")"
+        return 0
+    fi
+    if [[ -n "$inner" ]]; then
+        echo "holds a git repository at ${inner#"${checkout}/"}"
+        return 0
+    fi
+
+    if ! mounts=$(mounts_at_or_below "${checkout}/${rel}"); then
+        echo "cannot check it for mounts"
+        return 0
+    fi
+    if [[ -n "$mounts" ]]; then
+        echo "something is mounted at or inside it"
+        return 0
+    fi
+
+    # rm -rf stops halfway at the first directory it cannot empty, so check up front that
+    # this user can delete every entry: its parent and every directory inside must be
+    # writable, readable and searchable (files written by a container as root usually sit in
+    # root-owned directories), and a sticky directory must hold only this user's entries.
+    # Anything else is left whole for whoever owns it.
+    local dir="${checkout}/${rel}" blocked count owners
+    if [[ ! -w "$(dirname -- "$dir")" || ! -x "$(dirname -- "$dir")" ]]; then
+        echo "needs-root: you lack write or search permission on its parent directory (owner: $(stat -c '%U' -- "$(dirname -- "$dir")"))"
+        return 0
+    fi
+    if ! blocked=$(find -P "$dir" -xdev -type d \( ! -readable -o ! -writable -o ! -executable \) -printf '%u\n' 2>/dev/null); then
+        echo "needs-root: $(unreadable_summary "$dir")"
+        return 0
+    fi
+    if [[ -n "$blocked" ]]; then
+        count=$(printf '%s\n' "$blocked" | wc -l)
+        owners=$(printf '%s\n' "$blocked" | sort -u | paste -sd, -)
+        echo "needs-root: $count dir(s) in it lack read, write or search permission for you (owners: $owners)"
+        return 0
+    fi
+    if ! blocked=$(find -P "$dir" -xdev -type d -perm -1000 -exec find -P {} -mindepth 1 -maxdepth 1 ! -user "$(id -u)" -print -quit \; 2>/dev/null); then
+        echo "needs-root: $(unreadable_summary "$dir")"
+        return 0
+    fi
+    if [[ -n "$blocked" ]]; then
+        blocked="${blocked%%$'\n'*}"
+        echo "needs-root: a sticky directory in it holds entries of other users (${blocked#"${checkout}/"})"
+        return 0
+    fi
+}
+
+# Describe the dirs inside a tree that this user cannot read or search, for a needs-root
+# reason: how many it could see and who owns them (a dir inside an unreadable one stays unseen)
+# Usage: unreadable_summary <dir>
+unreadable_summary() {
+    local found count owners
+    found=$(find -P "$1" -xdev -type d \( ! -readable -o ! -executable \) -printf '%u\n' 2>/dev/null) || true
+    if [[ -z "$found" ]]; then
+        echo "parts of it cannot be read or searched by you"
+        return 0
+    fi
+    count=$(printf '%s\n' "$found" | wc -l)
+    owners=$(printf '%s\n' "$found" | sort -u | paste -sd, -)
+    echo "$count dir(s) in it cannot be read or searched by you (owners: $owners)"
+}
+
+#
+# Main
+#
+
+TOTAL_BYTES=0
+TOTAL_DIRS=0
+TOTAL_SKIPPED=0
+FAILED=0
+
+# Usage: clean_checkout <checkout> <state>
+clean_checkout() {
+    local checkout="$1" state="$2" resolved toplevel home_resolved last claude_last
+
+    case "$state" in
+        bare) return 0 ;;
+        locked) info "${checkout}: skipped, the worktree is locked"; return 0 ;;
+        prunable) info "${checkout}: skipped, the worktree directory is gone"; return 0 ;;
+    esac
+
+    if ! resolved=$(realpath -e -- "$checkout" 2>/dev/null) || [[ ! -d "$resolved" ]]; then
+        warn "${checkout}: skipped, cannot resolve it"
+        return 0
+    fi
+
+    # home-dotfiles style repos (core.worktree) list one directory and work in another:
+    # everything git ignores there is somebody's data, not build output
+    if ! toplevel=$(git -C "$resolved" rev-parse --show-toplevel 2>/dev/null) \
+        || [[ "$(realpath -m -- "$toplevel")" != "$resolved" ]]; then
+        warn "${checkout}: skipped, its work tree is not this directory"
+        return 0
+    fi
+    home_resolved=$(realpath -m -- "$HOME")
+    if [[ "$resolved" == / || "$resolved" == "$home_resolved" || "$home_resolved" == "${resolved}/"* ]]; then
+        warn "${checkout}: skipped, it is your home directory or contains it"
+        return 0
+    fi
+
+    if checkout_in_use "$resolved"; then
+        info "${checkout}: skipped, a running Claude Code session works in it"
+        return 0
+    fi
+
+    if ! last=$(checkout_last_touched "$resolved"); then
+        info "${checkout}: skipped, cannot read when it was last touched"
+        return 0
+    fi
+    if ! claude_last=$(claude_last_activity_for_path "$resolved"); then
+        info "${checkout}: skipped, cannot read its Claude Code session transcripts"
+        return 0
+    fi
+    if (( claude_last > last )); then
+        last=$claude_last
+    fi
+    if (( last >= CUTOFF )); then
+        info "${checkout}: recent, last touched $(format_epoch "$last")"
+        return 0
+    fi
+
+    if ! find_removable "$resolved"; then
+        warn "${checkout}: skipped, cannot search it completely"
+        return 0
+    fi
+    local note
+    # Dirs only root can delete are reported even with -q: nothing else ever removes them
+    for note in "${SKIPPED_NOTES[@]}"; do
+        printf '%s\n' "$note"
+    done
+    if [[ ${#SUDO_HINTS[@]} -gt 0 ]]; then
+        printf '  to let a later run remove them, hand them back (not run here):\n'
+        for note in "${SUDO_HINTS[@]}"; do
+            printf '%s\n' "$note"
+        done
+        TOTAL_SKIPPED=$(( TOTAL_SKIPPED + ${#SKIPPED_NOTES[@]} ))
+    fi
+    if [[ ${#REMOVABLE[@]} -eq 0 ]]; then
+        info "${checkout}: stale since $(format_epoch "$last"), no build output to remove"
+        for note in "${KEPT_NOTES[@]}"; do
+            info "$note"
+        done
+        return 0
+    fi
+
+    printf '%s%s%s: stale since %s\n' "$BOLD" "$checkout" "$RESET" "$(format_epoch "$last")"
+    for note in "${KEPT_NOTES[@]}"; do
+        info "$note"
+    done
+    local dir bytes
+    for dir in "${REMOVABLE[@]}"; do
+        bytes=$(du -s -B1 -x -- "$dir" 2>/dev/null | cut -f1) || bytes=""
+        [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+        # A subshell, so a guard that dies stops only this directory
+        if (safe_rm_rf "$dir" "$resolved"); then
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "  would remove ${dir#"${resolved}/"}/ ($(human_size "$bytes"))"
+            else
+                echo "  removed ${dir#"${resolved}/"}/ ($(human_size "$bytes"))"
+            fi
+            TOTAL_BYTES=$(( TOTAL_BYTES + bytes ))
+            TOTAL_DIRS=$(( TOTAL_DIRS + 1 ))
+        else
+            warn "  failed to remove ${dir}"
+            FAILED=$(( FAILED + 1 ))
+        fi
+    done
+}
+
+load_checkouts
+load_session_paths
+
+if [[ "$ALL_WORKTREES" == true ]]; then
+    for i in "${!ALL_CHECKOUTS[@]}"; do
+        clean_checkout "${ALL_CHECKOUTS[$i]}" "${ALL_CHECKOUT_STATES[$i]}"
+    done
+else
+    current=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not inside a checkout (a bare repository?); use --all-worktrees"
+    current_resolved=$(realpath -e -- "$current")
+    current_state="ok"
+    for i in "${!ALL_CHECKOUTS[@]}"; do
+        if [[ "$(realpath -m -- "${ALL_CHECKOUTS[$i]}")" == "$current_resolved" ]]; then
+            current_state="${ALL_CHECKOUT_STATES[$i]}"
+        fi
+    done
+    clean_checkout "$current" "$current_state"
+fi
+
+skipped_note=""
+if [[ "$TOTAL_SKIPPED" -gt 0 ]]; then
+    skipped_note="; ${TOTAL_SKIPPED} dir(s) skipped, they need root (see above)"
+fi
+if [[ "$DRY_RUN" == true ]]; then
+    echo "Total: ${TOTAL_DIRS} dir(s), $(human_size "$TOTAL_BYTES") would be freed (${TOTAL_BYTES} bytes)${skipped_note}; dry run, pass --apply to remove"
+else
+    echo "Total: ${TOTAL_DIRS} dir(s), $(human_size "$TOTAL_BYTES") freed (${TOTAL_BYTES} bytes)${skipped_note}"
+fi
+
+if [[ "$FAILED" -gt 0 ]]; then
+    die "${FAILED} director(y/ies) could not be removed, see the warnings above"
+fi

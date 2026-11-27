@@ -1,7 +1,7 @@
 ---
 name: git-worktrees-and-issues
 description: Use when creating, switching to or removing a git worktree, or starting a branch for a ticket. Covers `git wt`, `git issue-branch` and `git wt-cleanup` from the user's gitconfig, which replace `git worktree add`, `git worktree remove`, `git checkout -b` for a ticket, and the EnterWorktree tool.
-trigger-keywords: worktree, worktrees, git wt, wt-cleanup, issue-branch, branch for the ticket, branch for ticket, new branch, clean up the worktree
+trigger-keywords: worktree, worktrees, git wt, wt-cleanup, wt-clean-builds, build output, disk space, issue-branch, branch for the ticket, branch for ticket, new branch, clean up the worktree
 ---
 
 # Worktrees and ticket branches
@@ -27,3 +27,7 @@ git -C <worktree> wt-cleanup --yes-safe
 It removes the worktree only when its branch is merged into the main branch, deletes the merged branch, and keeps untracked files worth keeping in place for a later `git wt <branch>`. It never answers a safety question: it stops instead. It also refuses while another Claude session was active in the worktree in the last 24 hours. When it stops, tell the user why and leave the worktree as it is. Pass `--force` only when the user asks to remove a worktree of an unmerged branch; the branch is then kept.
 
 `git wt-cleanup -l` lists every worktree with its branch state, read-only. Never delete a worktree directory with `rm -rf` or `git worktree remove`.
+
+## Free disk space
+
+`git wt-clean-builds --all-worktrees` lists the ignored build output (`node_modules`, `build`, `target`, `.gradle`, `dist`, `.venv`) of the checkouts of a repo that nobody touched for 30 days (`--stale-days N`), and skips those a running Claude session works in. It is a dry run; only run it with `--apply` when the user asks for the space back. Never `rm -rf` build output by hand.
