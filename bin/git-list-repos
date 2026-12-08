@@ -12,6 +12,8 @@ usage() {
 Usage: git list-repos [DIRECTORY]
 
 Recursively find all git repositories and print their relative paths.
+Does not descend into a repository, follows no symlinked directory, and skips
+linked worktrees and submodule checkouts (a directory whose .git is a file).
 
 Arguments:
   DIRECTORY    Directory to scan for git repositories (default: current directory)

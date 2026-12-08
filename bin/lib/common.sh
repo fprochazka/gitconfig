@@ -520,6 +520,7 @@ checkout_last_touched() {
 
 # Recursive helper for find_git_repos - not meant to be called directly
 # DFS traversal that stops at git repositories (doesn't descend into them)
+# Never follows symlinks: a link back to an ancestor would make the walk endless
 _find_git_repos_recurse() {
     local dir="$1"
 
@@ -529,28 +530,23 @@ _find_git_repos_recurse() {
         return
     fi
 
+    # A .git file marks a linked worktree or a submodule checkout: synced through its main repo, so skip it whole
+    [[ -e "$dir/.git" ]] && return
+
     local entry
 
-    # Recurse into non-hidden subdirectories
-    # The || true prevents set -e from triggering when glob doesn't match
-    for entry in "$dir"/*/; do
-        [[ -d "$entry" ]] && _find_git_repos_recurse "${entry%/}" || true
-    done
-
-    # Hidden directories (.[!.] matches .x but not . or ..)
-    for entry in "$dir"/.[!.]*/; do
-        [[ -d "$entry" ]] && _find_git_repos_recurse "${entry%/}" || true
-    done
-
-    # Directories starting with .. (..? matches ..x but not ..)
-    for entry in "$dir"/..?*/; do
-        [[ -d "$entry" ]] && _find_git_repos_recurse "${entry%/}" || true
+    # Non-hidden, hidden (.x) and ..x subdirectories; the || continue keeps set -e quiet when a glob does not match
+    for entry in "$dir"/*/ "$dir"/.[!.]*/ "$dir"/..?*/; do
+        entry="${entry%/}"
+        [[ -d "$entry" && ! -L "$entry" ]] || continue
+        _find_git_repos_recurse "$entry"
     done
 }
 
 # Find all git repositories under a directory
 # Outputs absolute paths, one per line, sorted
-# Does not descend into directories that are already git repositories
+# Does not descend into directories that are already git repositories, nor into symlinked
+# directories, linked worktrees or submodule checkouts
 # Usage: find_git_repos [directory]
 find_git_repos() {
     local dir="${1:-.}"
