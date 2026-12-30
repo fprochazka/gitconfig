@@ -918,40 +918,285 @@ remove_claude_project_entry() {
 # Marker written at the root of a removed worktree whose unversioned files were kept in place
 readonly WORKTREE_ARCHIVED_MARKER=".worktree-archived"
 
-# Unversioned paths that are build output or IDE state, never worth keeping.
-# Directory names match at any depth, suffixes match the end of file names.
-readonly KEEPER_EXCLUDE_DIRS=(.worktrees build .gradle .kotlin out target node_modules .next .nx dist coverage .venv __pycache__ .pytest_cache .ruff_cache .mypy_cache .idea .settings)
-readonly KEEPER_EXCLUDE_SUFFIXES=(.class .iml .tsbuildinfo .project .classpath .factorypath .flattened-pom.xml)
+# Directories that only a tool creates, for its own output or cache, whatever lies next to them
+readonly TOOL_OUTPUT_DIRS=(.gradle .kotlin node_modules .next .nx .venv __pycache__ .pytest_cache .ruff_cache .mypy_cache)
 
-# ERE matching relative paths excluded from keeper files
-_keeper_exclude_regex() {
-    local re="^${WORKTREE_ARCHIVED_MARKER//./\\.}$"
-    local entry
-    for entry in "${KEEPER_EXCLUDE_DIRS[@]}"; do
-        re="${re}|(^|/)${entry//./\\.}(/|$)"
-    done
-    for entry in "${KEEPER_EXCLUDE_SUFFIXES[@]}"; do
-        re="${re}|${entry//./\\.}$"
-    done
-    echo "$re"
+# Directory names people also use for their own files. Such a directory is build output only
+# next to a tracked build file of a tool that writes a directory of that name. Kept short on
+# purpose: a missing entry leaves build output on the disk, a wrong one deletes data.
+declare -grA BUILD_DIR_FILES=(
+    [build]="build.gradle build.gradle.kts settings.gradle settings.gradle.kts package.json pyproject.toml setup.py"
+    [coverage]="package.json"
+    [dist]="package.json pyproject.toml setup.py"
+    [out]="next.config.js next.config.mjs next.config.ts"
+    [target]="pom.xml Cargo.toml build.sbt"
+)
+
+# Directories with IDE settings. They hold work too (shelved changes, HTTP requests, run
+# configurations, breakpoints in workspace.xml, data sources), so only the files listed here
+# go: what the IDE writes again from the build files when it opens the project. * stands for
+# anything but "/", ** for that too. Everything else in them is data.
+readonly IDE_SETTINGS_DIRS=(.idea .settings)
+readonly IDE_REGENERATED_FILES=(
+    .idea/modules.xml .idea/compiler.xml .idea/gradle.xml .idea/misc.xml .idea/jarRepositories.xml
+    '.idea/*.iml' '.idea/modules/**.iml' '.idea/libraries/Gradle__*.xml' '.idea/libraries/Maven__*.xml'
+    .settings/org.eclipse.buildship.core.prefs .settings/org.eclipse.m2e.core.prefs
+)
+readonly REGENERABLE_FILE_NAMES=(.project .classpath .factorypath .flattened-pom.xml)
+readonly REGENERABLE_FILE_SUFFIXES=(.class .iml .tsbuildinfo)
+
+# What load_build_output_rules read about one checkout. The keys are relative paths with a
+# leading "/", so that no path is an empty or special subscript.
+_BUILD_OUTPUT_CHECKOUT="" # empty: nothing loaded, everything counts as data
+declare -gA _BUILD_OUTPUT_TRACKED_DIRS=() _BUILD_OUTPUT_IGNORED_DIRS=() _BUILD_OUTPUT_TRACKED_FILES=() _BUILD_OUTPUT_DIR_KINDS=()
+
+# git without the environment settings that change how it reads paths given to it
+_git_plain_paths() {
+    env -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_NOGLOB_PATHSPECS -u GIT_ICASE_PATHSPECS git "$@"
 }
 
-# List a worktree's "keeper" files: untracked and ignored files that are not build
-# output (KEEPER_EXCLUDE_*), and not an identical copy of the same path in the main
-# repo (warmup_worktree copies those in, so they carry no worktree-specific value).
+# Fill an array from a file of NUL-terminated records that ends with an empty one, which the
+# writer adds after everything else succeeded. Without it the list was cut short (a full disk, a
+# killed command, a read error), and this fails. The empty record is not part of the array.
+# Usage: read_complete_list <file> <array name>
+read_complete_list() {
+    local -n _complete_list="$2"
+    _complete_list=()
+    mapfile -d '' -t _complete_list < "$1" || return 1
+    [[ ${#_complete_list[@]} -gt 0 && -z "${_complete_list[-1]}" ]] || { _complete_list=(); return 1; }
+    unset '_complete_list[-1]'
+}
+
+# Read what is_build_output needs to know about a checkout: its directories with tracked files,
+# those of them that are ignored folders, and its tracked build files. Call it again before
+# every decision to delete. Returns non-zero when any of it cannot be read completely;
+# is_build_output then says no to everything.
+#
+# A folder is ignored when the ignore rules match it, or would match any file or directory put
+# into it: data/* with an exception for data/README.md means the same as data/.
+# Usage: load_build_output_rules <checkout>
+load_build_output_rules() {
+    local checkout list_file input_file errors_file file dir="" name names i status=0
+    local -a files=() dirs=() answers=()
+    local -A build_file_names=()
+    _BUILD_OUTPUT_CHECKOUT=""
+    _BUILD_OUTPUT_TRACKED_DIRS=()
+    _BUILD_OUTPUT_IGNORED_DIRS=()
+    _BUILD_OUTPUT_TRACKED_FILES=()
+    _BUILD_OUTPUT_DIR_KINDS=()
+    checkout=$(realpath -e -- "$1") || return 1
+    make_temp_file list_file || return 1
+    make_temp_file input_file || return 1
+    make_temp_file errors_file || return 1
+
+    git -C "$checkout" ls-files -z > "$list_file" && printf '\0' >> "$list_file" || return 1
+    read_complete_list "$list_file" files || return 1
+    for names in "${BUILD_DIR_FILES[@]}"; do
+        for name in $names; do
+            build_file_names["/$name"]=1
+        done
+    done
+    for file in "${files[@]}"; do
+        if [[ -n "${build_file_names["/${file##*/}"]:-}" ]]; then
+            _BUILD_OUTPUT_TRACKED_FILES["/$file"]=1
+        fi
+        [[ "$file" == */* && "${file%/*}" != "$dir" ]] || continue
+        dir="${file%/*}"
+        # Every directory above a tracked file holds one too
+        file="$dir"
+        while [[ -z "${_BUILD_OUTPUT_TRACKED_DIRS["/$file"]:-}" ]]; do
+            _BUILD_OUTPUT_TRACKED_DIRS["/$file"]=1
+            [[ "$file" == */* ]] || break
+            file="${file%/*}"
+        done
+    done
+
+    # --no-index: a force-added file does not make an ignored directory less ignored. The "./"
+    # keeps a name such as ":" from being read as pathspec magic. With -v -n git answers for
+    # every path, four fields each, so a missing answer shows. A warning, such as an unreadable
+    # .gitignore, means the answers may be wrong.
+    dirs=("${!_BUILD_OUTPUT_TRACKED_DIRS[@]}")
+    if [[ ${#dirs[@]} -gt 0 ]]; then
+        for dir in "${dirs[@]}"; do
+            printf './%s\0./%s/any-file\0./%s/any-dir/\0' "${dir#/}" "${dir#/}" "${dir#/}" || return 1
+        done > "$input_file" || return 1
+        _git_plain_paths -C "$checkout" check-ignore --no-index -v -n -z --stdin < "$input_file" > "$list_file" 2> "$errors_file" || status=$?
+        [[ "$status" -le 1 && ! -s "$errors_file" ]] || return 1
+        mapfile -d '' -t answers < "$list_file" || return 1
+        [[ ${#answers[@]} -eq $(( ${#dirs[@]} * 12 )) ]] || return 1
+        for (( i = 0; i < ${#answers[@]}; i += 4 )); do
+            # source, line, pattern, path: no source when nothing matches, "!" for an exception
+            [[ -n "${answers[i]}" && "${answers[i + 2]}" != '!'* ]] || continue
+            _BUILD_OUTPUT_IGNORED_DIRS["${dirs[i / 12]}"]=1
+        done
+    fi
+    _BUILD_OUTPUT_CHECKOUT="$checkout"
+}
+
+# Decide whether an unversioned file or directory is build output or IDE files that a tool makes
+# again, so that deleting it loses nothing. This is the only place that decides it, for
+# git wt-cleanup, git wt-clean-builds and scripts that source this library. Everything it does
+# not know for certain is data:
+#   - a directory of TOOL_OUTPUT_DIRS, or one of BUILD_DIR_FILES that git ignores and that has a
+#     tracked build file of its tool beside it, is build output with everything in it, unless it
+#     holds a tracked file, is a repository itself, is a symlink or cannot be read
+#   - in a directory of IDE_SETTINGS_DIRS only the files of IDE_REGENERATED_FILES go
+#   - every other directory that git ignores or that holds no tracked file is data with
+#     everything in it, whatever the names below it: data/renders/out, vendor/package/build
+#   - in the directories left, those with source code, only the files of REGENERABLE_FILE_* go
+# Sets BUILD_OUTPUT_REFUSAL to why a directory is data, and BUILD_OUTPUT_DATA_DIR to the
+# directory above it that makes it data, if there is one.
+# Call load_build_output_rules first, and both in the same shell: the answers are cached.
+# Usage: is_build_output <path relative to the checkout>
+BUILD_OUTPUT_REFUSAL=""
+BUILD_OUTPUT_DATA_DIR=""
+# shellcheck disable=SC2034 # both are read by the scripts that source this
+is_build_output() {
+    local path="${1%/}" rest prefix="" name kind entry
+    BUILD_OUTPUT_REFUSAL="git cannot tell what is tracked and ignored here"
+    BUILD_OUTPUT_DATA_DIR=""
+    [[ -n "$_BUILD_OUTPUT_CHECKOUT" ]] || return 1
+    BUILD_OUTPUT_REFUSAL="not a path inside the checkout"
+    [[ -n "$path" && "/${path}/" != *//* && "/${path}/" != */./* && "/${path}/" != */../* ]] || return 1
+
+    # From the top down: the first directory that is output or data decides for all below it
+    rest="$path"
+    while [[ -n "$rest" ]]; do
+        name="${rest%%/*}"
+        prefix="${prefix:+${prefix}/}${name}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+
+        if [[ -z "$rest" && ( -L "${_BUILD_OUTPUT_CHECKOUT}/${prefix}" || ! -d "${_BUILD_OUTPUT_CHECKOUT}/${prefix}" ) ]]; then
+            BUILD_OUTPUT_REFUSAL="not a directory"
+            [[ -f "${_BUILD_OUTPUT_CHECKOUT}/${prefix}" && ! -L "${_BUILD_OUTPUT_CHECKOUT}/${prefix}" ]] || return 1
+            for entry in "${REGENERABLE_FILE_NAMES[@]}"; do
+                [[ "$name" != "$entry" ]] || return 0
+            done
+            for entry in "${REGENERABLE_FILE_SUFFIXES[@]}"; do
+                [[ "$name" != *"$entry" ]] || return 0
+            done
+            return 1
+        fi
+
+        kind="${_BUILD_OUTPUT_DIR_KINDS["/$prefix"]:-}"
+        if [[ -z "$kind" ]]; then
+            _build_output_dir_kind "$prefix"
+            kind="$REPLY"
+            _BUILD_OUTPUT_DIR_KINDS["/$prefix"]="$kind"
+        fi
+        case "$kind" in
+            output) return 0 ;;
+            source) ;;
+            ide)
+                BUILD_OUTPUT_REFUSAL="IDE settings"
+                [[ -n "$rest" && -f "${_BUILD_OUTPUT_CHECKOUT}/${path}" && ! -L "${_BUILD_OUTPUT_CHECKOUT}/${path}" ]] || return 1
+                rest="${name}/${rest}"
+                for entry in "${IDE_REGENERATED_FILES[@]}"; do
+                    # shellcheck disable=SC2053 # a glob on purpose; its * would match "/" as well
+                    if [[ "$rest" == $entry && ( "$entry" == *'**'* || "${rest//[!\/]/}" == "${entry//[!\/]/}" ) ]]; then
+                        return 0
+                    fi
+                done
+                return 1
+                ;;
+            data:*)
+                BUILD_OUTPUT_REFUSAL="${kind#data:}"
+                if [[ -n "$rest" ]]; then
+                    BUILD_OUTPUT_DATA_DIR="$prefix"
+                    BUILD_OUTPUT_REFUSAL="inside ${prefix}/, which git ignores or does not track"
+                fi
+                return 1
+                ;;
+        esac
+    done
+    BUILD_OUTPUT_REFUSAL="holds tracked files"
+    return 1
+}
+
+# Set REPLY to "output", "source" (holds tracked files, look further down), "ide" (IDE settings,
+# each file is judged by its name) or "data:<why>" for
+# one directory, taking for granted that every directory above it is "source"
+_build_output_dir_kind() {
+    local rel="$1" name="${1##*/}" parent="" entry class="" beside=false status=0
+    local dir="${_BUILD_OUTPUT_CHECKOUT}/${rel}"
+    [[ "$rel" != */* ]] || parent="${rel%/*}/"
+
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        REPLY="data:a symlink or no directory"
+        return 0
+    fi
+
+    for entry in "${IDE_SETTINGS_DIRS[@]}"; do
+        [[ "$name" != "$entry" ]] || class=ide
+    done
+    for entry in "${TOOL_OUTPUT_DIRS[@]}"; do
+        [[ "$name" != "$entry" ]] || class=tool
+    done
+    # A fixed list of names, because any other name must not be used as a subscript unchecked
+    for entry in "${!BUILD_DIR_FILES[@]}"; do
+        [[ "$name" != "$entry" ]] || class=generic
+    done
+
+    REPLY="data:git ignores it or does not track it"
+    if [[ -n "$class" ]]; then
+        if [[ ! -r "$dir" || ! -x "$dir" ]]; then
+            REPLY="data:cannot be read"
+            return 0
+        elif [[ -e "${dir}/.git" || -L "${dir}/.git" ]]; then
+            REPLY="data:a git repository"
+            return 0
+        elif [[ "$class" == ide ]]; then
+            REPLY=ide
+            return 0
+        elif [[ -n "${_BUILD_OUTPUT_TRACKED_DIRS["/$rel"]:-}" ]]; then
+            : # decided below, like any directory with tracked files
+        elif [[ "$class" == tool ]]; then
+            REPLY=output
+            return 0
+        else
+            for entry in ${BUILD_DIR_FILES[$name]}; do
+                if [[ -n "${_BUILD_OUTPUT_TRACKED_FILES["/${parent}${entry}"]:-}" \
+                    && -f "${_BUILD_OUTPUT_CHECKOUT}/${parent}${entry}" && ! -L "${_BUILD_OUTPUT_CHECKOUT}/${parent}${entry}" ]]; then
+                    beside=true
+                fi
+            done
+            if [[ "$beside" == false ]]; then
+                REPLY="data:no tracked build file beside it that makes a ${name}/ directory"
+            else
+                # Not ignored means the project does not treat it as output: somebody may be
+                # about to commit it
+                _git_plain_paths -C "$_BUILD_OUTPUT_CHECKOUT" check-ignore -q -- "./$rel" 2>/dev/null || status=$?
+                case "$status" in
+                    0) REPLY=output; return 0 ;;
+                    1) REPLY="data:git does not ignore it" ;;
+                    *) REPLY="data:git check-ignore failed" ;;
+                esac
+            fi
+        fi
+    fi
+
+    if [[ -n "${_BUILD_OUTPUT_TRACKED_DIRS["/$rel"]:-}" && -z "${_BUILD_OUTPUT_IGNORED_DIRS["/$rel"]:-}" ]]; then
+        REPLY=source
+    fi
+}
+
+# List a worktree's "keeper" files: untracked and ignored files that are neither build output
+# nor files an IDE writes again (see is_build_output), and not an identical copy of the same path in the main
+# repo (warmup_worktree copies those in, so they carry no worktree-specific value) that stays
+# there, i.e. that is not build output there.
 # Ignored directories are listed collapsed by git, so build output is never walked;
-# collapsed directories that are not excluded (e.g. .claude/plans/) are expanded.
+# collapsed directories that are not build output (e.g. .claude/plans/) are expanded.
 # Git may list a collapsed directory and its subdirectory both, hence the dedupe.
 #
-# Everything left out (excluded entries, pruned directories, identical copies) is
-# appended NUL-delimited to <discarded_file> when given, so a caller can show what
-# a forced removal would delete.
+# Everything left out (build output, files the IDE writes again, identical copies) is appended
+# NUL-delimited to <discarded_file> when given, so a caller can show what a forced
+# removal would delete.
 #
 # Fifos, sockets and empty directories are neither kept nor listed as discarded.
 #
-# Returns non-zero when any part of the worktree could not be listed (git failure,
-# unreadable directory, file vanishing mid-walk). The output is then incomplete and
-# must never be used to decide what survives a removal.
+# Returns non-zero when any part of the worktree could not be listed (git failure or
+# warning, unreadable directory, file vanishing mid-walk). The output is then incomplete
+# and must never be used to decide what survives a removal.
 #
 # Output: NUL-delimited paths relative to the worktree root
 # Usage: list_worktree_keeper_files <worktree_path> [main_repo_root] [discarded_file]
@@ -959,43 +1204,38 @@ list_worktree_keeper_files() {
     local worktree_path="$1"
     local main_root="${2:-}"
     local discarded_file="${3:-/dev/null}"
-    local exclude_re
-    exclude_re=$(_keeper_exclude_regex)
 
-    # find arguments pruning excluded directories while expanding a collapsed dir
-    local -a prune_args=()
-    local dir
-    for dir in "${KEEPER_EXCLUDE_DIRS[@]}"; do
-        prune_args+=(-name "$dir" -o)
-    done
-    unset 'prune_args[${#prune_args[@]}-1]'
-
-    local raw_file expanded_file candidates_file
+    local raw_file errors_file expanded_file candidates_file
     make_temp_file raw_file || return 1
-    make_temp_file expanded_file || { rm -f -- "$raw_file"; return 1; }
-    make_temp_file candidates_file || { rm -f -- "$raw_file" "$expanded_file"; return 1; }
+    make_temp_file errors_file || { rm -f -- "$raw_file"; return 1; }
+    make_temp_file expanded_file || { rm -f -- "$raw_file" "$errors_file"; return 1; }
+    make_temp_file candidates_file || { rm -f -- "$raw_file" "$errors_file" "$expanded_file"; return 1; }
 
+    # git ls-files only warns, and still exits 0, about a directory it cannot read
     local failed=0
-    if ! git -C "$worktree_path" ls-files -z --others --exclude-standard > "$raw_file" \
-        || ! git -C "$worktree_path" ls-files -z --others --ignored --exclude-standard --directory >> "$raw_file"; then
+    if ! git -C "$worktree_path" ls-files -z --others --exclude-standard > "$raw_file" 2> "$errors_file" \
+        || ! git -C "$worktree_path" ls-files -z --others --ignored --exclude-standard --directory >> "$raw_file" 2>> "$errors_file" \
+        || [[ -s "$errors_file" ]] \
+        || ! load_build_output_rules "$worktree_path"; then
+        cat -- "$errors_file" >&2
         warn "Cannot list the unversioned files of $worktree_path"
         failed=1
     fi
 
     local entry path
     while IFS= read -r -d '' entry; do
-        if [[ "$entry" =~ $exclude_re ]]; then
+        if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || is_build_output "$entry"; then
             printf '%s\0' "$entry" >> "$discarded_file"
         elif [[ "$entry" == */ ]]; then
-            # The "./" prefix keeps an entry starting with "-" from being parsed as a
-            # find option. Pruned directories are printed with a trailing "/".
-            if ! (cd -- "$worktree_path" && find "./${entry%/}" -type d \( "${prune_args[@]}" \) -prune -printf '%p/\0' -o \( -type f -o -type l \) -printf '%p\0') > "$expanded_file"; then
+            # The files in it one by one: a directory with IDE settings holds both kinds. The
+            # "./" prefix keeps an entry starting with "-" from being parsed as a find option.
+            if ! (cd -- "$worktree_path" && find "./${entry%/}" \( -type f -o -type l \) -printf '%p\0') > "$expanded_file"; then
                 warn "Cannot list everything under ${worktree_path}/${entry}"
                 failed=1
             fi
             while IFS= read -r -d '' path; do
                 path="${path#./}"
-                if [[ "$path" == */ ]] || [[ "$path" =~ $exclude_re ]]; then
+                if is_build_output "$path"; then
                     printf '%s\0' "$path" >> "$discarded_file"
                 else
                     printf '%s\0' "$path" >> "$candidates_file"
@@ -1006,8 +1246,15 @@ list_worktree_keeper_files() {
         fi
     done < "$raw_file"
 
-    sort -zu "$candidates_file" | while IFS= read -r -d '' entry; do
-        if [[ -n "$main_root" ]] && _is_same_as_main_repo "$worktree_path" "$main_root" "$entry"; then
+    # A copy that is build output in the main checkout does not count: git wt-clean-builds may
+    # delete it there. The checkouts can differ in that, because the build file next to it may
+    # be on one branch only. For a symlink it does not matter, the worktree has no content there. The rules now loaded are the main checkout's.
+    if [[ -n "$main_root" && -s "$candidates_file" ]] && ! load_build_output_rules "$main_root"; then
+        main_root=""
+    fi
+    LC_ALL=C sort -zu "$candidates_file" | while IFS= read -r -d '' entry; do
+        if [[ -n "$main_root" ]] && _is_same_as_main_repo "$worktree_path" "$main_root" "$entry" \
+            && { [[ -L "${worktree_path}/${entry}" ]] || ! is_build_output "$entry"; }; then
             printf '%s\0' "$entry" >> "$discarded_file"
             continue
         fi
@@ -1015,20 +1262,25 @@ list_worktree_keeper_files() {
     done
     [[ "${PIPESTATUS[0]}" -eq 0 ]] || failed=1
 
-    rm -f -- "$raw_file" "$expanded_file" "$candidates_file"
+    rm -f -- "$raw_file" "$errors_file" "$expanded_file" "$candidates_file"
     return "$failed"
 }
 
-# True when <rel> exists in the main repo with identical content (or symlink target), as a
-# file of its own: a directory of the main repo can be a symlink into the worktree, and then
-# both paths are the same file, which the removal deletes.
-# GNU cmp -s returns at once for regular files of different sizes.
+# True when deleting <rel> with the worktree loses nothing, because the main repo has it at the
+# same path with identical content, or because it is only a symlink to that path (warmup_worktree
+# links the directories of .idea/). GNU cmp -s returns at once for files of different sizes.
 _is_same_as_main_repo() {
-    local worktree_path="$1" main_root="$2" rel="$3"
+    local worktree_path="$1" main_root="$2" rel="$3" worktree_real main_real
     local wt_file="${worktree_path}/${rel}" main_file="${main_root}/${rel}"
-    [[ ! "${wt_file%/*}" -ef "${main_file%/*}" ]] || return 1
+    [[ -e "$main_file" || -L "$main_file" ]] || return 1
+    # A directory of the main repo can be a symlink into the worktree, and then both paths are
+    # the same file, which the removal deletes
+    worktree_real=$(realpath -e -- "$worktree_path") || return 1
+    main_real=$(realpath -m -- "$main_file") || return 1
+    [[ "$main_real" != "${worktree_real}/"* ]] || return 1
     if [[ -L "$wt_file" ]]; then
-        [[ -L "$main_file" ]] && [[ "$(readlink "$wt_file")" == "$(readlink "$main_file")" ]]
+        [[ -e "$wt_file" && "$(realpath -e -- "$wt_file")" == "$main_real" ]] && return 0
+        [[ -L "$main_file" ]] && [[ "$(readlink -- "$wt_file")" == "$(readlink -- "$main_file")" ]]
     else
         [[ -f "$main_file" ]] && [[ ! -L "$main_file" ]] && cmp -s -- "$wt_file" "$main_file"
     fi
@@ -1037,7 +1289,7 @@ _is_same_as_main_repo() {
 # Print "<count> <newest_mtime_epoch> <discarded_count>" of a worktree's keeper
 # files ("0 0 N" when there is nothing to keep, "? 0 0" when the worktree could not
 # be fully listed). discarded_count counts the unversioned entries removing the
-# worktree would delete: build output, IDE state, copies identical to the main repo.
+# worktree would delete: build output, files the IDE writes again, copies identical to the main repo.
 # Usage: worktree_keeper_summary <worktree_path> [main_repo_root]
 worktree_keeper_summary() {
     local worktree_path="$1"

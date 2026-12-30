@@ -4,9 +4,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/fixture.sh"
 
 main="$FIXTURES/repo"
 git init -q "$main"
-put "$main/.gitignore" $'dist/\ndata/\n*.local'
+put "$main/.gitignore" $'out/\ndist/\nbuild/\ntarget/\ncoverage/\ndata/\nlogs/*\n!logs/package.json\nnode_modules\n.idea/*\n!.idea/shared.xml\n*.class\n*.project\n*.local'
 put "$main/package.json" '{}'
+put "$main/site/next.config.js"
+put "$main/service/pom.xml"
+put "$main/tools/readme.txt"
+put "$main/.idea/shared.xml"
+put "$main/holds-tracked/package.json"
+put "$main/logs/package.json" '{}'
+put "$main/holds-tracked/dist/.gitkeep"
 git -C "$main" add .
+git -C "$main" add -f holds-tracked/dist
 git -C "$main" commit -qm initial
 
 # Create a worktree with a merged branch and set wt to its path
@@ -39,6 +47,129 @@ cleanup || true
 check "a main checkout that links into the worktree holds no second copy" exists "$wt/data/only-copy"
 rm "$main/data"
 
+# Everything the rule decides in one worktree: what is build output goes, the rest stays in place
+new_worktree rule
+newline=$'new\nline'
+output=(
+    dist/bundle.js
+    node_modules/pkg/dist/index.js
+    node_modules/pkg/data/file
+    dist/data/out/generated
+    site/out/index.html
+    service/target/app.jar
+    service/Main.class
+    coverage/lcov.info
+    .idea/modules.xml
+    .idea/rule.iml
+    .idea/modules/app/app.main.iml
+    .idea/libraries/Maven__junit.xml
+    tools/__pycache__/a.pyc
+)
+data=(
+    data/renders/cloud/scene/out/image.png
+    data/x/package.json
+    data/x/dist/a
+    data/node_modules/a
+    data/.idea/a
+    data/A.class
+    "data/with space/out/a b"
+    "data/$newline/out/a"
+    "data/$newline/out/$newline"
+    data/-dash/out/-a
+    "with space/out/a"
+    "$newline/dist/a"
+    -dash/build/a
+    out/image.png
+    tools/out/image.png
+    tools/dist/a
+    service/build/a
+    service/dist/a
+    untracked-js/dist/a
+    untracked-js/node_modules/a
+    holds-tracked/dist/a
+    tools/thesis.project
+    logs/dist/a
+    .idea/workspace.xml
+    .idea/shelf/Changes/shelved.patch
+    .idea/shelf/Changes/module.iml
+    .idea/httpRequests/a.http
+    .idea/runConfigurations/app.xml
+    .idea/dataSources.local.xml
+    .idea/libraries/own.xml
+    .settings/org.eclipse.jdt.core.prefs
+)
+for file in "${output[@]}" "${data[@]}"; do put "$wt/$file"; done
+put "$wt/untracked-js/package.json" '{}'
+put "$wt/tools/package.json" '{}'
+put "$wt/elsewhere/file"
+ln -s ../elsewhere "$wt/holds-tracked/node_modules"
+put "$FIXTURES/outside/file"
+ln -s "$FIXTURES/outside" "$wt/build"
+put "$main/.idea/inspectionProfiles/profile.xml"
+ln -s "$main/.idea/inspectionProfiles" "$wt/.idea/inspectionProfiles"
+mkdir -p "$main/data/same" "$wt/data/same/out" "$main/data/same/out"
+put "$wt/data/same/out/copy" 12345
+put "$main/data/same/out/copy" 12345
+put "$wt/data/same/out/edited" 12345
+put "$main/data/same/out/edited" 54321
+age "$wt"
+check "a worktree with build output and data is cleaned up" cleanup
+check "... and is no worktree any more" missing "$wt/.git"
+for file in "${output[@]}"; do check "$(printf 'goes: %q' "$file")" missing "$wt/$file"; done
+for file in "${data[@]}" untracked-js/package.json; do check "$(printf 'stays: %q' "$file")" exists "$wt/$file"; done
+check "stays: a symlink named node_modules" test -L "$wt/holds-tracked/node_modules"
+check "stays: a symlink named build" test -L "$wt/build"
+check "stays: what that symlink points to" exists "$FIXTURES/outside/file"
+check "goes: a symlink to the same path in the main checkout" missing "$wt/.idea/inspectionProfiles"
+check "goes: a copy of the same path in the main checkout" missing "$wt/data/same/out/copy"
+check "stays: a file of the same size with other content than in the main checkout" exists "$wt/data/same/out/edited"
+
+new_worktree unmerged
+git -C "$wt" commit -q --allow-empty -m "not merged"
+put "$wt/data/out/image.png"
+age "$wt"
+cleanup --force || true
+check "--force keeps data in place" exists "$wt/data/out/image.png"
+
+new_worktree untracked-build-file
+put "$wt/lib/readme.txt"
+git -C "$wt" add lib && git -C "$wt" commit -qm lib && git -C "$main" merge -q untracked-build-file
+put "$wt/lib/package.json" '{}'
+put "$wt/lib/dist/a"
+age "$wt"
+cleanup || true
+check "dist beside an untracked package.json is kept" exists "$wt/lib/dist/a"
+
+# The build file beside dist exists only on the main branch, so only there dist is build output
+new_worktree copy-is-output
+git -C "$main" checkout -q -b docs && put "$main/docs/package.json" '{}'
+git -C "$main" add docs && git -C "$main" commit -qm docs && git -C "$main" checkout -q master && git -C "$main" merge -q docs
+put "$wt/docs/dist/thesis.md" "same content"
+put "$main/docs/dist/thesis.md" "same content"
+age "$wt"
+cleanup || true
+check "a copy that is build output in the main checkout does not count" exists "$wt/docs/dist/thesis.md"
+
+new_worktree unreadable
+put "$wt/data/out/image.png"
+chmod 000 "$wt/data/out"
+cleanup || true
+check "a worktree with a directory it cannot read is left alone" exists "$wt/.git"
+( source "$BIN/lib/common.sh"; list_worktree_keeper_files "$wt" "$main" ) > /dev/null 2>&1 && status=0 || status=$?
+check "... and the listing of its files fails" test "$status" -ne 0
+chmod 700 "$wt/data/out"
+
+new_worktree outer
+git -C "$main" worktree add -q "$wt/.worktrees/inner" -b inner
+put "$wt/.worktrees/removed/.worktree-archived"
+put "$wt/.worktrees/removed/plan.md"
+cleanup || true
+check "a worktree that holds another one is left alone" exists "$wt/.worktrees/inner/.git"
+git -C "$main" worktree remove "$wt/.worktrees/inner"
+age "$wt"
+cleanup || true
+check "the kept files of a worktree removed inside it stay" exists "$wt/.worktrees/removed/plan.md"
+
 # Something writes an ignored file after the listing: a git that does so when the run gets to the
 # unsaved changes, right after it
 new_worktree late-write
@@ -53,5 +184,31 @@ cleanup || true
 rm "$FIXTURES/stubs/git"
 check "a file written after the listing stops the removal" exists "$wt/late.local"
 check "... of the whole worktree" exists "$wt/.git"
+
+git init -q "$FIXTURES/library"
+put "$FIXTURES/library/.gitignore" out/
+git -C "$FIXTURES/library" add . && git -C "$FIXTURES/library" commit -qm initial
+git config --global protocol.file.allow always
+new_worktree submodule
+git -C "$wt" submodule --quiet add "$FIXTURES/library" library
+git -C "$wt" commit -qm submodule && git -C "$main" merge -q submodule
+put "$wt/library/out/image.png"
+age "$wt"
+cleanup || true
+check "a worktree with an ignored out folder without a build file in a submodule is left alone" exists "$wt/library/out/image.png"
+
+# A directory whose name git reads as "from the top of the repository" when it is given a path
+main="$FIXTURES/magic"
+git init -q "$main"
+put "$main/.gitignore" /build/
+put "$main/package.json" '{}'
+put "$main/:/package.json" '{}'
+git -C "$main" --literal-pathspecs add . && git -C "$main" commit -qm initial
+new_worktree magic-path
+put "$wt/build/a"
+put "$wt/:/build/notes"
+age "$wt"
+cleanup || true
+check "a folder that is not ignored stays below a directory named :" exists "$wt/:/build/notes"
 
 finish

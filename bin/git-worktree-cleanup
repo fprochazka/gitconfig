@@ -118,8 +118,12 @@ deleted without asking.
 
 Each worktree also shows whether it may still be needed:
   - keep: unversioned files worth keeping (untracked or ignored files that are
-    not build output, IDE state, or an identical copy of the main repo's file;
-    fifos, sockets and empty directories are never kept)
+    not build output, a file the IDE writes again such as .idea/modules.xml, or
+    an identical copy of a main repo file that is not build output there;
+    fifos, sockets and empty directories are never kept). A directory named out,
+    dist, build, target or coverage is build output only when git ignores it and
+    a tracked build file of a tool that makes it lies beside it, and nothing
+    inside an ignored or untracked directory such as data/ is
   - sessions: Claude Code sessions started in the worktree directory
 
 Select one worktree or several at once ("3 7 12-40"); the whole selection is
@@ -501,7 +505,7 @@ remote_backed_refs() {
 # recursively, all of these must hold:
 #   - git status shows nothing: no tracked, staged or conflicted change and no
 #     untracked file (ignored files are allowed only when they are build output or
-#     IDE state per KEEPER_EXCLUDE_*, and contain no nested repository)
+#     files the IDE writes again per is_build_output, and contain no nested repository)
 #   - no rebase, merge, cherry-pick, revert or bisect in progress
 #   - no file marked assume-unchanged or skip-worktree
 #   - no commit reachable from any of its refs (branches, tags, notes, stash, HEAD)
@@ -557,9 +561,6 @@ verify_worktree_submodules() {
     local -a subs=()
     mapfile -d '' -t subs < "$list_file"
 
-    local exclude_re
-    exclude_re=$(_keeper_exclude_regex)
-
     local backed_file
     make_temp_file backed_file || { SUBMODULE_PROBLEMS="  cannot create a temp file"; return 1; }
 
@@ -610,15 +611,15 @@ verify_worktree_submodules() {
             [[ ! -e "$state_path" ]] || problems+=("  ${sp}: operation in progress: ${state}")
         done
 
-        # Ignored content must be build output or IDE state, with no repository inside
-        if ! git -C "$sub" ls-files -z --others --ignored --exclude-standard --directory > "$list_file"; then
+        # Ignored content must be build output or files the IDE writes again, with no repository inside
+        if ! git -C "$sub" ls-files -z --others --ignored --exclude-standard --directory > "$list_file" || ! load_build_output_rules "$sub"; then
             problems+=("  ${sp}: cannot list its ignored files")
         else
             local -a ignored=()
             mapfile -d '' -t ignored < "$list_file"
             for entry in "${ignored[@]}"; do
-                if [[ ! "$entry" =~ $exclude_re ]]; then
-                    problems+=("  ${sp}: ignored file that is not build output or IDE state: ${entry}")
+                if ! is_build_output "$entry"; then
+                    problems+=("  ${sp}: ignored file that is not build output or files the IDE writes again: ${entry}")
                 elif [[ "$entry" == */ && -d "${sub}/${entry}" && ! -L "${sub}/${entry%/}" ]]; then
                     if ! found=$(find -P "${sub}/${entry%/}" -name .git -prune -print -quit); then
                         problems+=("  ${sp}: cannot search ${entry} for nested repositories")
@@ -1120,6 +1121,12 @@ remove_worktree() {
         [[ "$ASK_ANSWER" =~ ^[Yy]$ ]] || die "Aborted; this worktree was not removed."
     fi
 
+    # Worktrees created inside this one would go, or be moved about, together with it
+    local nested
+    for nested in "$selected_path"/.worktrees/*/.git "$selected_path"/.worktrees/.[!.]*/.git; do
+        [[ ! -e "$nested" ]] || die "$selected_path holds another worktree, ${nested%/.git}; remove that one first. This worktree was not removed"
+    done
+
     # A list that could not be completed must never decide what survives a forced removal
     local keepers_file discarded_file
     make_temp_file keepers_file || die "Failed to create a temp file"
@@ -1134,7 +1141,7 @@ remove_worktree() {
 
     local shown
     if [[ ${#discarded[@]} -gt 0 ]]; then
-        echo "${#discarded[@]} unversioned entries are deleted with the worktree (build output, IDE state, copies identical to the main repo):"
+        echo "${#discarded[@]} unversioned entries are deleted with the worktree (build output, files the IDE writes again, copies identical to the main repo):"
         for shown in "${discarded[@]:0:10}"; do
             echo "  $shown"
         done
@@ -1488,8 +1495,14 @@ cleanup_orphaned_dirs() {
 
     print_yellow "Found ${#orphaned[@]} orphaned worktree directories (not tracked by git):"
     echo ""
+    # Without git nothing tells which of their files matter, so say how much there is
+    local content
     for dir in "${orphaned[@]}"; do
-        echo "  ${dir}/"
+        if content=$(find -P "$dir" ! -type d -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { printf "%d files, %.0f", NR, s }'); then
+            printf '  %s/ (%s)\n' "$dir" "${content% *} $(numfmt --to=iec --suffix=B -- "${content##* }")"
+        else
+            printf '  %s/ (cannot be read completely)\n' "$dir"
+        fi
     done
     echo ""
     ask remove-orphans "Remove all orphaned directories? [y/N]: " "nothing was removed"
