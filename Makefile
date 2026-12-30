@@ -1,7 +1,7 @@
-.PHONY: lint lint-all check test test-help test-plugin help
+.PHONY: lint lint-all check test test-help test-plugin test-cleanup help
 
 SHELL := /bin/bash
-SCRIPTS := $(shell find bin -type f -name 'git-*' -executable) $(wildcard bin/lib/*.sh)
+SCRIPTS := $(shell find bin -type f -name 'git-*' -executable) $(wildcard bin/lib/*.sh) $(wildcard tests/*.sh)
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-15s\033[0m %s\n", $$1, $$2}'
@@ -39,3 +39,9 @@ test-plugin: ## Verify the Claude Code plugin and its marketplace entry carry th
 		echo "FAIL: plugin.json version '$$plugin' differs from marketplace.json version '$$entry'"; exit 1; \
 	fi; \
 	echo "Plugin and marketplace entry are both at version $$plugin"
+
+test-cleanup: ## Run the worktree cleanup commands against throwaway repositories in /tmp
+	@for script in tests/*-test.sh; do \
+		bash "$$script" || { echo "FAIL: $$script"; exit 1; }; \
+	done
+	@echo "All cleanup tests passed"

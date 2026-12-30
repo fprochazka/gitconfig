@@ -21,6 +21,7 @@
 ├── coding-agent-plugins/claude-code/
 │   ├── .claude-plugin/plugin.json  # Plugin manifest, same version as the marketplace entry
 │   └── skills/*/SKILL.md   # Skills that teach an agent the commands and config of this repo
+├── tests/                  # Tests of the cleanup commands, on throwaway repositories
 ├── Makefile                # Lint and test commands
 └── README.md               # User-facing documentation
 ```
@@ -67,6 +68,7 @@ After modifying any scripts, always run:
 make lint      # shellcheck validation
 make test      # bash syntax check
 make test-help # verify --help works for all commands
+make test-cleanup # after changes to git wt-cleanup, git wt-clean-builds or what they share
 ```
 
 ## Keep In Sync

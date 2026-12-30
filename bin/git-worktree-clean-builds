@@ -2,7 +2,7 @@
 #
 # git-worktree-clean-builds - Remove ignored build output from checkouts nobody touched for a while
 #
-# Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--apply] [-q]
+# Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--exclude DIR] [--apply] [-q]
 #
 # Removes directories named like build output (node_modules, build, target,
 # .gradle, dist, .venv) that git ignores and that hold no tracked file, from the
@@ -29,13 +29,14 @@ readonly BUILD_DIR_NAMES=(node_modules build target .gradle dist .venv)
 
 STALE_DAYS=30
 ALL_WORKTREES=false
+EXCLUDED=() # resolved paths whose checkouts are left alone
 QUIET=false
 # Read by safe_rm_rf: nothing is deleted unless --apply
 DRY_RUN=true
 
 show_help() {
     cat << 'EOF'
-Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--apply] [-q]
+Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--exclude DIR] [--apply] [-q]
 
 Remove build output from checkouts nobody touched for a while, so that disk space
 comes back without touching any work. Only directories named node_modules, build,
@@ -76,6 +77,7 @@ Options:
                         (default: 30)
     --all-worktrees     Clean the main checkout and every linked worktree of the
                         repository, not just the checkout this runs in
+    --exclude DIR       Leave checkouts at or below DIR alone (repeatable)
     --apply             Remove the directories; without it, only print what
                         would be removed and how much space it would free
     -q, --quiet         Print only the checkouts with something to remove, the
@@ -107,6 +109,11 @@ while [[ $# -gt 0 ]]; do
         --all-worktrees)
             ALL_WORKTREES=true
             shift
+            ;;
+        --exclude)
+            [[ $# -ge 2 && "$2" == /*[!/]* ]] || die "--exclude needs an absolute path other than /"
+            EXCLUDED+=("$(realpath -m -- "$2")")
+            shift 2
             ;;
         --apply)
             DRY_RUN=false
@@ -478,6 +485,14 @@ clean_checkout() {
         return 0
     fi
 
+    local excluded
+    for excluded in "${EXCLUDED[@]}"; do
+        if [[ "$resolved" == "$excluded" || "$resolved" == "${excluded}/"* ]]; then
+            info "${checkout}: skipped, it lies in the excluded ${excluded}"
+            return 0
+        fi
+    done
+
     if checkout_in_use "$resolved"; then
         info "${checkout}: skipped, a running Claude Code session works in it"
         return 0
@@ -529,6 +544,12 @@ clean_checkout() {
     done
     local dir bytes
     for dir in "${REMOVABLE[@]}"; do
+        for excluded in "${EXCLUDED[@]}"; do
+            if [[ "$excluded" == "$dir" || "$excluded" == "${dir}/"* ]]; then
+                info "  kept ${dir#"${resolved}/"}/ (it holds the excluded ${excluded})"
+                continue 2
+            fi
+        done
         bytes=$(du -s -B1 -x -- "$dir" 2>/dev/null | cut -f1) || bytes=""
         [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
         # A subshell, so a guard that dies stops only this directory
