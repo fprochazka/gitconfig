@@ -68,6 +68,17 @@ chmod +x "$FIXTURES/stubs/dirname"
 rm "$FIXTURES/stubs/dirname"
 check "stays: a folder whose check was killed" exists "$killed/node_modules/clone"
 
+session="$FIXTURES/session"
+new_repo "$session"
+put "$session/dist/file"
+age "$session"
+put "$HOME/.claude/projects/${session//[^a-zA-Z0-9]/-}/1.jsonl" "{\"timestamp\":\"$(date -u +%FT%TZ)\"}"
+printf '#!/bin/bash\n[[ "$*" != -u ]] || exit 2\nexec /usr/bin/sort "$@"\n' > "$FIXTURES/stubs/sort"
+chmod +x "$FIXTURES/stubs/sort"
+(cd "$session" && git-worktree-clean-builds --apply) > /dev/null 2>&1 || true
+rm "$FIXTURES/stubs/sort"
+check "stays: a folder of a checkout whose sessions could not be looked up" exists "$session/dist"
+
 # What happens between the search and the delete: a du that does it, called for each folder
 # Usage: changed_meanwhile <name> <shell command run in the checkout>
 changed_meanwhile() {

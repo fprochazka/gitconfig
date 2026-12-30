@@ -501,10 +501,10 @@ checkout_last_touched() {
     [[ ! -s "$errors_file" ]] || return 1
     # A tracked file deleted from the work tree (or below a deleted or replaced
     # directory) has nothing to stat: stat reports it, goes on with the rest and
-    # exits non-zero. Those are the only errors allowed; any other (permission
-    # denied, ...) is a read failure.
-    value=$({ (cd -- "$dir" && LC_ALL=C xargs -0 -r stat -c '%Y' -- < "$files_file") 2> "$errors_file" || true; } \
-        | awk 'BEGIN { max = 0 } { if ($1 > max) max = $1 } END { print max }')
+    # exits non-zero, which xargs reports as 123. Those are the only errors allowed; any
+    # other (permission denied, a killed stat, ...) is a read failure.
+    value=$({ (cd -- "$dir" && LC_ALL=C xargs -0 -r stat -c '%Y' -- < "$files_file") 2> "$errors_file" || [[ $? -eq 123 ]]; } \
+        | awk 'BEGIN { max = 0 } { if ($1 > max) max = $1 } END { print max }') || return 1
     [[ "$value" =~ ^[0-9]+$ ]] || return 1
     if grep -q -v -E ': (No such file or directory|Not a directory)$' "$errors_file"; then
         return 1
@@ -1409,6 +1409,8 @@ claude_last_activity_for_path() {
     done
 
     slug=$(claude_project_slug "$1")
+    local projects_dirs
+    projects_dirs=$(_claude_projects_dirs) || return 1
     local -a project_dirs=()
     while IFS= read -r projects_dir; do
         [[ -n "$projects_dir" ]] || continue
@@ -1426,7 +1428,7 @@ claude_last_activity_for_path() {
                 fi
             done
         fi
-    done < <(_claude_projects_dirs)
+    done <<< "$projects_dirs"
 
     local transcripts_file
     make_temp_file transcripts_file || return 1
