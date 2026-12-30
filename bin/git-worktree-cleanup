@@ -554,12 +554,12 @@ verify_worktree_submodules() {
 
     # Initialized (checked-out) submodules, recursively, relative to the worktree
     # shellcheck disable=SC2016 # expanded by the shell git submodule foreach runs
-    if ! git -C "$wt" submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$list_file"; then
+    local -a subs=()
+    if ! git -C "$wt" submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$list_file" \
+        || ! printf '\0' >> "$list_file" || ! read_complete_list "$list_file" subs; then
         SUBMODULE_PROBLEMS="  cannot list the submodules of $wt (git submodule foreach failed)"
         return 1
     fi
-    local -a subs=()
-    mapfile -d '' -t subs < "$list_file"
 
     local backed_file
     make_temp_file backed_file || { SUBMODULE_PROBLEMS="  cannot create a temp file"; return 1; }
@@ -611,12 +611,12 @@ verify_worktree_submodules() {
             [[ ! -e "$state_path" ]] || problems+=("  ${sp}: operation in progress: ${state}")
         done
 
+        local -a ignored=()
         # Ignored content must be build output or files the IDE writes again, with no repository inside
-        if ! git -C "$sub" ls-files -z --others --ignored --exclude-standard --directory > "$list_file" || ! load_build_output_rules "$sub"; then
+        if ! git -C "$sub" ls-files -z --others --ignored --exclude-standard --directory > "$list_file" \
+            || ! printf '\0' >> "$list_file" || ! read_complete_list "$list_file" ignored || ! load_build_output_rules "$sub"; then
             problems+=("  ${sp}: cannot list its ignored files")
         else
-            local -a ignored=()
-            mapfile -d '' -t ignored < "$list_file"
             for entry in "${ignored[@]}"; do
                 if ! is_build_output "$entry"; then
                     problems+=("  ${sp}: ignored file that is not build output or files the IDE writes again: ${entry}")
@@ -706,14 +706,15 @@ verify_worktree_submodules() {
         visited["$sp"]=1
     done
     local repo_prefix repo_dir line gitlink content
+    local -a index_lines=()
     for repo_prefix in "" "${subs[@]}"; do
         repo_dir="$wt"
         [[ -z "$repo_prefix" ]] || repo_dir="${wt}/${repo_prefix}"
-        if ! git -C "$repo_dir" ls-files -z --stage > "$list_file"; then
+        if ! git -C "$repo_dir" ls-files -z --stage > "$list_file" || ! printf '\0' >> "$list_file" || ! read_complete_list "$list_file" index_lines; then
             problems+=("  ${repo_prefix:-.}: cannot read its index")
             continue
         fi
-        while IFS= read -r -d '' line; do
+        for line in "${index_lines[@]}"; do
             [[ "$line" == "160000 "* ]] || continue
             gitlink="${line#*$'\t'}"
             [[ -z "$repo_prefix" ]] || gitlink="${repo_prefix}/${gitlink}"
@@ -726,21 +727,20 @@ verify_worktree_submodules() {
             elif [[ -n "$content" ]]; then
                 problems+=("  ${gitlink}: has content but is not a checked-out submodule; cannot verify it")
             fi
-        done < "$list_file"
+        done
     done
 
     # Submodule git dirs under the worktree's modules dir that no checked-out
     # submodule uses (deinitialized ones) would be deleted unverified
     if [[ -e "$modules_dir" ]]; then
+        local -a module_dirs=()
         # Every git dir has an objects dir, also a half-deleted one without HEAD
         # No -prune: a submodule path component named "objects" must not hide a git dir
         # below it; the sibling filter below drops object stores and their subdirs.
         # -mindepth 2: $modules_dir itself is never a submodule git dir
-        if ! find -P "$modules_dir" -mindepth 2 -name objects -type d -printf '%h\0' > "$list_file"; then
+        if ! find -P "$modules_dir" -mindepth 2 -name objects -type d -printf '%h\0' > "$list_file" || ! printf '\0' >> "$list_file" || ! read_complete_list "$list_file" module_dirs; then
             problems+=("  cannot search ${modules_dir} for submodule git dirs")
         else
-            local -a module_dirs=()
-            mapfile -d '' -t module_dirs < "$list_file"
             local module_dir known resolved
             for module_dir in "${module_dirs[@]}"; do
                 # A git dir has refs, HEAD or config next to objects; lfs/objects and
@@ -807,7 +807,7 @@ require_fully_removable() {
     (cd -- "$wt" && find -P . -path ./.git -prune -o -type d \( ! -writable -o ! -readable -o ! -executable \) -print0) > "$blocked_file" \
         || find_ok=false
     local -a blocked=()
-    mapfile -d '' -t blocked < "$blocked_file"
+    printf '\0' >> "$blocked_file" && read_complete_list "$blocked_file" blocked || find_ok=false
     rm -f -- "$blocked_file"
     if [[ ${#blocked[@]} -gt 0 ]]; then
         warn "git could not delete everything in these directories (not writable, readable or searchable by you):"
@@ -1060,20 +1060,30 @@ check_recent_session_activity() {
 require_keepers_unchanged() {
     local wt="$1" main_worktree="$2"
     shift 2
-    local before_file now_file
-    make_temp_file before_file || die "Failed to create a temp file; nothing was removed"
+    local now_file path changed=""
+    local -a now=()
+    local -A before=()
     make_temp_file now_file || die "Failed to create a temp file; nothing was removed"
-    if ! list_worktree_keeper_files "$wt" "$main_worktree" > "$now_file"; then
+    if ! list_worktree_keeper_files "$wt" "$main_worktree" > "$now_file" || ! read_complete_list "$now_file" now; then
         die "Could not list all unversioned files of $wt again (see above); nothing was removed"
     fi
-    [[ $# -eq 0 ]] || printf '%s\0' "$@" | LC_ALL=C sort -z > "$before_file"
-    LC_ALL=C sort -z -o "$now_file" "$now_file"
-    if ! cmp -s "$before_file" "$now_file"; then
-        warn "The unversioned files worth keeping changed since they were listed (< gone, > new):"
-        diff <(tr '\0' '\n' < "$before_file") <(tr '\0' '\n' < "$now_file") | grep '^[<>]' || true
+    rm -f -- "$now_file"
+    for path in "$@"; do before["/$path"]=1; done
+    for path in "${now[@]}"; do
+        if [[ -n "${before["/$path"]:-}" ]]; then
+            before["/$path"]=still
+        else
+            changed+="  new:  ${path}"$'\n'
+        fi
+    done
+    for path in "$@"; do
+        [[ "${before["/$path"]}" == still ]] || changed+="  gone: ${path}"$'\n'
+    done
+    if [[ -n "$changed" ]]; then
+        warn "The unversioned files worth keeping changed since they were listed:"
+        printf '%s' "$changed" >&2
         die "Nothing was removed; run it again"
     fi
-    rm -f -- "$before_file" "$now_file"
 }
 
 # Remove a worktree and optionally its branch. When the worktree has keeper
@@ -1131,12 +1141,11 @@ remove_worktree() {
     local keepers_file discarded_file
     make_temp_file keepers_file || die "Failed to create a temp file"
     make_temp_file discarded_file || die "Failed to create a temp file"
-    if ! list_worktree_keeper_files "$selected_path" "$main_worktree" "$discarded_file" > "$keepers_file"; then
+    local -a keepers=() discarded=()
+    if ! list_worktree_keeper_files "$selected_path" "$main_worktree" "$discarded_file" > "$keepers_file" \
+        || ! read_complete_list "$keepers_file" keepers || ! read_complete_list "$discarded_file" discarded; then
         die "Could not list all unversioned files of $selected_path (see above); nothing was removed"
     fi
-    local -a keepers=() discarded=()
-    mapfile -d '' -t keepers < "$keepers_file"
-    mapfile -d '' -t discarded < "$discarded_file"
     rm -f -- "$keepers_file" "$discarded_file"
 
     local shown
@@ -1174,11 +1183,10 @@ remove_worktree() {
         local found_file
         make_temp_file found_file || die "Failed to create a temp file; this worktree was not removed"
         for entry in "${search_dirs[@]}"; do
-            if ! find -P "${selected_path}/${entry}" -name .git -prune -printf '%h\0' > "$found_file"; then
+            if ! find -P "${selected_path}/${entry}" -name .git -prune -printf '%h\0' > "$found_file" || ! printf '\0' >> "$found_file" || ! read_complete_list "$found_file" found; then
                 rm -f -- "$found_file"
                 die "Could not search ${selected_path}/${entry} for nested repositories (see above); this worktree was not removed"
             fi
-            mapfile -d '' -t found < "$found_file"
             nested_repos+=("${found[@]}")
         done
         rm -f -- "$found_file"

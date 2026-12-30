@@ -1188,8 +1188,8 @@ _build_output_dir_kind() {
 # collapsed directories that are not build output (e.g. .claude/plans/) are expanded.
 # Git may list a collapsed directory and its subdirectory both, hence the dedupe.
 #
-# Everything left out (build output, files the IDE writes again, identical copies) is appended
-# NUL-delimited to <discarded_file> when given, so a caller can show what a forced
+# Everything left out (build output, files the IDE writes again, identical copies) is written
+# to <discarded_file> in the same way when given, so a caller can show what a forced
 # removal would delete.
 #
 # Fifos, sockets and empty directories are neither kept nor listed as discarded.
@@ -1198,72 +1198,81 @@ _build_output_dir_kind() {
 # warning, unreadable directory, file vanishing mid-walk). The output is then incomplete
 # and must never be used to decide what survives a removal.
 #
-# Output: NUL-delimited paths relative to the worktree root
+# Output: NUL-terminated paths relative to the worktree root, then an empty record. Read it, and
+# the discarded file, with read_complete_list, which fails when that record is missing.
 # Usage: list_worktree_keeper_files <worktree_path> [main_repo_root] [discarded_file]
 list_worktree_keeper_files() {
     local worktree_path="$1"
     local main_root="${2:-}"
     local discarded_file="${3:-/dev/null}"
 
-    local raw_file errors_file expanded_file candidates_file
+    local raw_file errors_file expanded_file
     make_temp_file raw_file || return 1
-    make_temp_file errors_file || { rm -f -- "$raw_file"; return 1; }
-    make_temp_file expanded_file || { rm -f -- "$raw_file" "$errors_file"; return 1; }
-    make_temp_file candidates_file || { rm -f -- "$raw_file" "$errors_file" "$expanded_file"; return 1; }
+    make_temp_file errors_file || return 1
+    make_temp_file expanded_file || return 1
 
     # git ls-files only warns, and still exits 0, about a directory it cannot read
-    local failed=0
+    local -a raw=() expanded=() candidates=()
     if ! git -C "$worktree_path" ls-files -z --others --exclude-standard > "$raw_file" 2> "$errors_file" \
         || ! git -C "$worktree_path" ls-files -z --others --ignored --exclude-standard --directory >> "$raw_file" 2>> "$errors_file" \
+        || ! printf '\0' >> "$raw_file" \
         || [[ -s "$errors_file" ]] \
+        || ! read_complete_list "$raw_file" raw \
         || ! load_build_output_rules "$worktree_path"; then
         cat -- "$errors_file" >&2
         warn "Cannot list the unversioned files of $worktree_path"
-        failed=1
+        return 1
     fi
 
+    # Every write is checked: a full disk must not turn into a short list
     local entry path
-    while IFS= read -r -d '' entry; do
+    : > "$discarded_file" || return 1
+    for entry in "${raw[@]}"; do
         if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || is_build_output "$entry"; then
-            printf '%s\0' "$entry" >> "$discarded_file"
+            printf '%s\0' "$entry" >> "$discarded_file" || return 1
         elif [[ "$entry" == */ ]]; then
             # The files in it one by one: a directory with IDE settings holds both kinds. The
             # "./" prefix keeps an entry starting with "-" from being parsed as a find option.
-            if ! (cd -- "$worktree_path" && find "./${entry%/}" \( -type f -o -type l \) -printf '%p\0') > "$expanded_file"; then
+            if ! (cd -- "$worktree_path" && find "./${entry%/}" \( -type f -o -type l \) -printf '%p\0') > "$expanded_file" \
+                || ! printf '\0' >> "$expanded_file" \
+                || ! read_complete_list "$expanded_file" expanded; then
                 warn "Cannot list everything under ${worktree_path}/${entry}"
-                failed=1
+                return 1
             fi
-            while IFS= read -r -d '' path; do
+            for path in "${expanded[@]}"; do
                 path="${path#./}"
                 if is_build_output "$path"; then
-                    printf '%s\0' "$path" >> "$discarded_file"
+                    printf '%s\0' "$path" >> "$discarded_file" || return 1
                 else
-                    printf '%s\0' "$path" >> "$candidates_file"
+                    candidates+=("$path")
                 fi
-            done < "$expanded_file"
+            done
         else
-            printf '%s\0' "$entry" >> "$candidates_file"
+            candidates+=("$entry")
         fi
-    done < "$raw_file"
+    done
 
     # A copy that is build output in the main checkout does not count: git wt-clean-builds may
     # delete it there. The checkouts can differ in that, because the build file next to it may
-    # be on one branch only. For a symlink it does not matter, the worktree has no content there. The rules now loaded are the main checkout's.
-    if [[ -n "$main_root" && -s "$candidates_file" ]] && ! load_build_output_rules "$main_root"; then
+    # be on one branch only. For a symlink it does not matter, the worktree has no content there.
+    # The rules now loaded are the main checkout's.
+    if [[ -n "$main_root" && ${#candidates[@]} -gt 0 ]] && ! load_build_output_rules "$main_root"; then
         main_root=""
     fi
-    LC_ALL=C sort -zu "$candidates_file" | while IFS= read -r -d '' entry; do
+    local -A listed=()
+    for entry in "${candidates[@]}"; do
+        [[ -z "${listed["/$entry"]:-}" ]] || continue
+        listed["/$entry"]=1
         if [[ -n "$main_root" ]] && _is_same_as_main_repo "$worktree_path" "$main_root" "$entry" \
             && { [[ -L "${worktree_path}/${entry}" ]] || ! is_build_output "$entry"; }; then
-            printf '%s\0' "$entry" >> "$discarded_file"
+            printf '%s\0' "$entry" >> "$discarded_file" || return 1
             continue
         fi
-        printf '%s\0' "$entry"
+        printf '%s\0' "$entry" || return 1
     done
-    [[ "${PIPESTATUS[0]}" -eq 0 ]] || failed=1
-
-    rm -f -- "$raw_file" "$errors_file" "$expanded_file" "$candidates_file"
-    return "$failed"
+    printf '\0' >> "$discarded_file" || return 1
+    printf '\0' || return 1
+    rm -f -- "$raw_file" "$errors_file" "$expanded_file"
 }
 
 # True when deleting <rel> with the worktree loses nothing, because the main repo has it at the
@@ -1294,19 +1303,20 @@ _is_same_as_main_repo() {
 worktree_keeper_summary() {
     local worktree_path="$1"
     local main_root="${2:-}"
-    local list_file discarded_file discarded_count summary
+    local list_file discarded_file summary
+    local -a keepers=() discarded=()
     make_temp_file list_file || { echo "? 0 0"; return 0; }
     make_temp_file discarded_file || { rm -f -- "$list_file"; echo "? 0 0"; return 0; }
-    if ! list_worktree_keeper_files "$worktree_path" "$main_root" "$discarded_file" > "$list_file" 2>/dev/null; then
+    if ! list_worktree_keeper_files "$worktree_path" "$main_root" "$discarded_file" > "$list_file" 2>/dev/null \
+        || ! read_complete_list "$list_file" keepers || ! read_complete_list "$discarded_file" discarded; then
         rm -f -- "$list_file" "$discarded_file"
         echo "? 0 0"
         return 0
     fi
-    discarded_count=$(tr -cd '\0' < "$discarded_file" | wc -c)
-    summary=$( (cd -- "$worktree_path" && xargs -0 -r stat -c '%Y' -- < "$list_file" 2>/dev/null || true) \
+    summary=$( (cd -- "$worktree_path" && [[ ${#keepers[@]} -gt 0 ]] && printf '%s\0' "${keepers[@]}" | xargs -0 -r stat -c '%Y' -- 2>/dev/null || true) \
         | awk 'BEGIN { n = 0; max = 0 } { n++; if ($1 > max) max = $1 } END { print n, max }')
     rm -f -- "$list_file" "$discarded_file"
-    echo "$summary $discarded_count"
+    echo "$summary ${#discarded[@]}"
 }
 
 # Claude Code project directory name for a path: every non-alphanumeric char

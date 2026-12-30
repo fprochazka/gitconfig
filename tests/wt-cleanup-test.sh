@@ -185,6 +185,15 @@ rm "$FIXTURES/stubs/git"
 check "a file written after the listing stops the removal" exists "$wt/late.local"
 check "... of the whole worktree" exists "$wt/.git"
 
+# A full disk or a file size limit must not turn into a short list of files worth keeping
+new_worktree cut-short
+for number in {100..139}; do put "$wt/out/file-$number"; put "$wt/tools/out/file-$number"; done
+( trap '' XFSZ; ulimit -f 1; source "$BIN/lib/common.sh"; list_worktree_keeper_files "$wt" "$main" 2> /dev/null; echo "done" >&2 ) 2> "$FIXTURES/status" | cat > "$FIXTURES/list" || true
+listed=$(grep -zc file- "$FIXTURES/list") || true
+check "a listing whose temp files are cut at a size limit fails or is complete" test ! -s "$FIXTURES/status" -o "$listed" -eq 80
+( source "$BIN/lib/common.sh"; if list_worktree_keeper_files "$wt" "$main" > /dev/full 2> /dev/null; then exit 1; fi ) && status=0 || status=$?
+check "a listing that cannot be written fails" test "$status" -eq 0
+
 git init -q "$FIXTURES/library"
 put "$FIXTURES/library/.gitignore" out/
 git -C "$FIXTURES/library" add . && git -C "$FIXTURES/library" commit -qm initial
