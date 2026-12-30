@@ -201,7 +201,10 @@ load_checkouts() {
 
 # Directories running sessions work in (cwd, launch cwd, git worktree root), resolved
 SESSION_PATHS=()
+SESSION_PATHS_READ=0 # epoch
 load_session_paths() {
+    SESSION_PATHS=()
+    SESSION_PATHS_READ=$(date +%s)
     if ! command -v cc-session-tools > /dev/null 2>&1; then
         warn "cc-session-tools not found: cannot see running Claude Code sessions, only their transcripts are checked"
         return 0
@@ -551,9 +554,68 @@ report_data_dirs() {
     done
 }
 
+# True when nobody touched a checkout for --stale-days days and no running session works in it.
+# Sets LAST_TOUCHED, or NOT_STALE to why not.
+# Usage: checkout_is_stale <resolved_checkout>
+LAST_TOUCHED=0
+NOT_STALE=""
+checkout_is_stale() {
+    local resolved="$1" claude_last
+    if checkout_in_use "$resolved"; then
+        NOT_STALE="skipped, a running Claude Code session works in it"
+        return 1
+    fi
+    if ! LAST_TOUCHED=$(checkout_last_touched "$resolved") || [[ ! "$LAST_TOUCHED" =~ ^[0-9]+$ ]]; then
+        NOT_STALE="skipped, cannot read when it was last touched"
+        return 1
+    fi
+    if ! claude_last=$(claude_last_activity_for_path "$resolved") || [[ ! "$claude_last" =~ ^[0-9]+$ ]]; then
+        NOT_STALE="skipped, cannot read its Claude Code session transcripts"
+        return 1
+    fi
+    if (( claude_last > LAST_TOUCHED )); then
+        LAST_TOUCHED=$claude_last
+    fi
+    if (( LAST_TOUCHED >= CUTOFF )); then
+        NOT_STALE="recent, last touched $(format_epoch "$LAST_TOUCHED")"
+        return 1
+    fi
+}
+
+# Every check again for one directory, right before it is deleted: measuring and removing the
+# ones before it took a while. Sets STILL_REFUSED to why it stays. Running sessions are asked
+# for again when the last answer is older than 5 seconds.
+# Usage: may_still_remove <resolved_checkout> <relative_dir>
+STILL_REFUSED=""
+may_still_remove() {
+    local resolved="$1" rel="$2" parent verdict
+    if (( $(date +%s) - SESSION_PATHS_READ > 5 )); then
+        load_session_paths
+    fi
+    if ! checkout_is_stale "$resolved"; then
+        STILL_REFUSED="$NOT_STALE"
+        return 1
+    fi
+    parent="$rel"
+    while [[ "$parent" == */* ]]; do
+        parent="${parent%/*}"
+        if [[ -e "${resolved}/${parent}/.git" || -L "${resolved}/${parent}/.git" ]]; then
+            STILL_REFUSED="${parent}/ is a git repository now"
+            return 1
+        fi
+    done
+    if ! load_build_output_rules "$resolved"; then
+        STILL_REFUSED="cannot read what is tracked and ignored"
+        return 1
+    fi
+    verdict=$(removal_verdict "$resolved" "$rel") || verdict=""
+    STILL_REFUSED="${verdict:-the check did not finish}"
+    [[ "$verdict" == ok ]]
+}
+
 # Usage: clean_checkout <checkout> <state>
 clean_checkout() {
-    local checkout="$1" state="$2" resolved toplevel home_resolved last claude_last
+    local checkout="$1" state="$2" resolved toplevel home_resolved last
 
     case "$state" in
         bare) return 0 ;;
@@ -587,26 +649,11 @@ clean_checkout() {
         fi
     done
 
-    if checkout_in_use "$resolved"; then
-        info "${checkout}: skipped, a running Claude Code session works in it"
+    if ! checkout_is_stale "$resolved"; then
+        info "${checkout}: ${NOT_STALE}"
         return 0
     fi
-
-    if ! last=$(checkout_last_touched "$resolved"); then
-        info "${checkout}: skipped, cannot read when it was last touched"
-        return 0
-    fi
-    if ! claude_last=$(claude_last_activity_for_path "$resolved"); then
-        info "${checkout}: skipped, cannot read its Claude Code session transcripts"
-        return 0
-    fi
-    if (( claude_last > last )); then
-        last=$claude_last
-    fi
-    if (( last >= CUTOFF )); then
-        info "${checkout}: recent, last touched $(format_epoch "$last")"
-        return 0
-    fi
+    last=$LAST_TOUCHED
 
     if ! find_removable "$resolved"; then
         warn "${checkout}: skipped, cannot search it completely"
@@ -647,9 +694,8 @@ clean_checkout() {
         done
         bytes=$(du -s -B1 -x -- "$dir" 2>/dev/null | cut -f1) || bytes=""
         [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
-        # Measuring and removing the ones before took a while: ask again
-        if [[ "$DRY_RUN" == false ]] && ! { load_build_output_rules "$resolved" && is_build_output "${dir#"${resolved}/"}"; }; then
-            warn "  kept ${dir}, it is no longer build output"
+        if [[ "$DRY_RUN" == false ]] && ! may_still_remove "$resolved" "${dir#"${resolved}/"}"; then
+            warn "  kept ${dir}, which passed the checks before: ${STILL_REFUSED}"
             continue
         fi
         # A subshell, so a guard that dies stops only this directory

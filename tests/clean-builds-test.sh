@@ -68,6 +68,30 @@ chmod +x "$FIXTURES/stubs/dirname"
 rm "$FIXTURES/stubs/dirname"
 check "stays: a folder whose check was killed" exists "$killed/node_modules/clone"
 
+# What happens between the search and the delete: a du that does it, called for each folder
+# Usage: changed_meanwhile <name> <shell command run in the checkout>
+changed_meanwhile() {
+    meanwhile="$FIXTURES/$1"
+    new_repo "$meanwhile"
+    put "$meanwhile/tools/readme.txt"
+    git -C "$meanwhile" add . && git -C "$meanwhile" commit -qm tools
+    put "$meanwhile/node_modules/file"
+    age "$meanwhile"
+    printf '#!/bin/bash\n(cd "%s" && %s) > /dev/null\nexec /usr/bin/du "$@"\n' "$meanwhile" "$2" > "$FIXTURES/stubs/du"
+    chmod +x "$FIXTURES/stubs/du"
+    (cd "$meanwhile" && git-worktree-clean-builds --apply) > "$FIXTURES/log" 2>&1 || true
+    rm "$FIXTURES/stubs/du"
+    [[ -e "$meanwhile/node_modules/file" ]]
+}
+check "stays: a folder in which a clone was made meanwhile" changed_meanwhile clone-meanwhile "git init -q node_modules/clone"
+check "stays: a folder of a checkout somebody edited meanwhile" changed_meanwhile edited-meanwhile "echo new > tools/readme.txt"
+check "stays: a folder that git does not ignore any more" changed_meanwhile unignored-meanwhile "echo > .gitignore; touch -d '-40 days' .gitignore"
+cp "$FIXTURES/stubs/cc-session-tools" "$FIXTURES/no-sessions"
+check "stays: a folder of a checkout a session started in meanwhile" changed_meanwhile session-meanwhile \
+    "sleep 6; printf '#!/bin/sh\necho \"[{\\\\\"cwd\\\\\": \\\\\"$FIXTURES/session-meanwhile\\\\\"}]\"\n' > $FIXTURES/stubs/cc-session-tools"
+check "... because of the session" grep -q "a running Claude Code session works in it" "$FIXTURES/log"
+cp "$FIXTURES/no-sessions" "$FIXTURES/stubs/cc-session-tools"
+
 magic="$FIXTURES/magic"
 new_repo "$magic"
 put "$magic/.gitignore" /build/
