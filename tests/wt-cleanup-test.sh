@@ -39,4 +39,19 @@ cleanup || true
 check "a main checkout that links into the worktree holds no second copy" exists "$wt/data/only-copy"
 rm "$main/data"
 
+# Something writes an ignored file after the listing: a git that does so when the run gets to the
+# unsaved changes, right after it
+new_worktree late-write
+real_git=$(command -v git)
+cat > "$FIXTURES/stubs/git" <<STUB
+#!/bin/bash
+[[ " \$* " != *" --untracked-files=no "* ]] || echo late > "$wt/late.local"
+exec "$real_git" "\$@"
+STUB
+chmod +x "$FIXTURES/stubs/git"
+cleanup || true
+rm "$FIXTURES/stubs/git"
+check "a file written after the listing stops the removal" exists "$wt/late.local"
+check "... of the whole worktree" exists "$wt/.git"
+
 finish

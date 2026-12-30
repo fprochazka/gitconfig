@@ -1053,6 +1053,28 @@ check_recent_session_activity() {
     warn "Claude session activity in this worktree ${when}${own_session:+ (other than this session)}; a session may still be working here."
 }
 
+# Die unless the unversioned files worth keeping are still the ones found before the
+# prompts, which may have waited a while: a new one would be deleted without a word
+# Usage: require_keepers_unchanged <worktree_path> <main_worktree> <rel_path>...
+require_keepers_unchanged() {
+    local wt="$1" main_worktree="$2"
+    shift 2
+    local before_file now_file
+    make_temp_file before_file || die "Failed to create a temp file; nothing was removed"
+    make_temp_file now_file || die "Failed to create a temp file; nothing was removed"
+    if ! list_worktree_keeper_files "$wt" "$main_worktree" > "$now_file"; then
+        die "Could not list all unversioned files of $wt again (see above); nothing was removed"
+    fi
+    [[ $# -eq 0 ]] || printf '%s\0' "$@" | LC_ALL=C sort -z > "$before_file"
+    LC_ALL=C sort -z -o "$now_file" "$now_file"
+    if ! cmp -s "$before_file" "$now_file"; then
+        warn "The unversioned files worth keeping changed since they were listed (< gone, > new):"
+        diff <(tr '\0' '\n' < "$before_file") <(tr '\0' '\n' < "$now_file") | grep '^[<>]' || true
+        die "Nothing was removed; run it again"
+    fi
+    rm -f -- "$before_file" "$now_file"
+}
+
 # Remove a worktree and optionally its branch. When the worktree has keeper
 # files, offers to keep them in place (see remove_worktree_keeping_files).
 # Usage: remove_worktree <path> <branch>
@@ -1209,20 +1231,8 @@ remove_worktree() {
     fi
 
     if [[ "$keep_files" == true ]]; then
-        # Files that appeared or vanished while the prompts waited would not be kept;
-        # list again right before the copy and stop if the set changed
-        local relisted_file
-        make_temp_file relisted_file || die "Failed to create a temp file"
-        if ! list_worktree_keeper_files "$selected_path" "$main_worktree" > "$relisted_file"; then
-            die "Could not list all unversioned files of $selected_path again (see above); nothing was removed"
-        fi
-        if ! cmp -s <(printf '%s\0' "${keepers[@]}" | sort -z) <(sort -z "$relisted_file"); then
-            warn "The unversioned files changed while you were deciding (< gone, > new):"
-            diff <(printf '%s\n' "${keepers[@]}" | sort) <(tr '\0' '\n' < "$relisted_file" | sort) | grep '^[<>]' || true
-            rm -f -- "$relisted_file"
-            die "Nothing was removed; run it again"
-        fi
-        rm -f -- "$relisted_file"
+        # Files that appeared or vanished while the prompts waited would not be kept
+        require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
         remove_worktree_keeping_files "$selected_path" "$main_worktree" "${keepers[@]}"
         # The directory stays, so its Claude Code project entry stays too
     else
@@ -1250,22 +1260,8 @@ remove_worktree() {
                 mutate git -c status.showUntrackedFiles=normal worktree remove "$selected_path"
             fi
         else
-            if [[ "$only_discarded" == true ]]; then
-                # A keeper written since the listing would be deleted by the force
-                local relisted_none
-                make_temp_file relisted_none || die "Failed to create a temp file"
-                if ! list_worktree_keeper_files "$selected_path" "$main_worktree" > "$relisted_none"; then
-                    rm -f -- "$relisted_none"
-                    die "Could not list all unversioned files of $selected_path again (see above); nothing was removed"
-                fi
-                if [[ -s "$relisted_none" ]]; then
-                    warn "Files worth keeping appeared since the listing:"
-                    tr '\0' '\n' < "$relisted_none" | sed 's/^/  /'
-                    rm -f -- "$relisted_none"
-                    die "Nothing was removed; run it again"
-                fi
-                rm -f -- "$relisted_none"
-            fi
+            # Not only before a force: a plain removal deletes ignored files too
+            require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
 
             # Re-check right before the removal: the prompts above may have waited a while
             require_no_mounts "$selected_path" "remove $selected_path"
@@ -1281,6 +1277,7 @@ remove_worktree() {
                 fi
                 ask force-remove "Force remove? [y/N]: " "this worktree was not removed"
                 if [[ "$ASK_ANSWER" =~ ^[Yy]$ ]]; then
+                    require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
                     # git worktree remove --force does not stop at mount points
                     require_no_mounts "$selected_path" "force-remove $selected_path"
                     git worktree remove --force "$selected_path"
