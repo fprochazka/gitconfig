@@ -30,4 +30,4 @@ It removes the worktree only when its branch is merged into the main branch, del
 
 ## Free disk space
 
-`git wt-clean-builds --all-worktrees` lists the ignored build output (`node_modules`, `build`, `target`, `.gradle`, `dist`, `.venv`) of the checkouts of a repo that nobody touched for 30 days (`--stale-days N`), and skips those a running Claude session works in. It is a dry run; only run it with `--apply` when the user asks for the space back. Never `rm -rf` build output by hand.
+`git wt-clean-builds --all-worktrees` lists the ignored build output (`node_modules`, `build`, `target`, `.gradle`, `dist`, `.venv`) of the checkouts of a repo that nobody touched for 30 days (`--stale-days N`), and skips those a running Claude session works in. A folder that only has such a name, without a tracked build file beside it or inside an ignored folder, is listed as "left alone" and stays. It is a dry run; only run it with `--apply` when the user asks for the space back. Never `rm -rf` build output by hand.

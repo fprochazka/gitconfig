@@ -5,16 +5,17 @@
 # Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--exclude DIR] [--apply] [-q]
 #
 # Removes directories named like build output (node_modules, build, target,
-# .gradle, dist, .venv) that git ignores and that hold no tracked file, from the
-# current checkout or, with --all-worktrees, from the main checkout and every
-# linked worktree of the repository, but only from those nobody touched for
-# --stale-days days. Dry run unless --apply.
+# .gradle, dist, .venv) that are build output by the rule of is_build_output in
+# lib/common.sh, from the current checkout or, with --all-worktrees, from the main
+# checkout and every linked worktree of the repository, but only from those nobody
+# touched for --stale-days days. Dry run unless --apply.
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
+declare -F is_build_output load_build_output_rules > /dev/null || die "lib/common.sh has no is_build_output; refusing to tell build output from data by its name alone"
 
 # Run as a git alias from inside a worktree, git may export GIT_DIR and friends,
 # which would override repository discovery in every `git -C <other checkout>` call
@@ -23,8 +24,8 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 # Reading status must never refresh an index: its mtime is one of the staleness signals
 export GIT_OPTIONAL_LOCKS=0
 
-# Directory names that count as build output. A directory is removed only when
-# git ignores it and it holds no tracked file, whatever its name.
+# Directory names to look at. Whether such a directory is build output is up to
+# is_build_output, and git must ignore it.
 readonly BUILD_DIR_NAMES=(node_modules build target .gradle dist .venv)
 
 STALE_DAYS=30
@@ -41,8 +42,14 @@ Usage: git wt-clean-builds [--stale-days N] [--all-worktrees] [--exclude DIR] [-
 Remove build output from checkouts nobody touched for a while, so that disk space
 comes back without touching any work. Only directories named node_modules, build,
 target, .gradle, dist or .venv go, at any depth, and only when git ignores them
-and they hold no tracked file. Dependency caches outside the checkout (~/.m2,
-~/.gradle, ~/.npm, the uv cache) are never touched, so a rebuild stays fast.
+and they hold no tracked file. A build, target or dist directory also needs a
+tracked build file beside it of a tool that writes a directory of that name
+(build.gradle, package.json, pyproject.toml, pom.xml, Cargo.toml, ...). Nothing
+inside a directory that git ignores or does not track goes, such as data/build or
+vendor/<package>/dist. What stays because of this is listed as "left alone" with
+its size, even with -q; several inside one directory share a line.
+Dependency caches outside the checkout (~/.m2, ~/.gradle, ~/.npm, the uv cache)
+are never touched, so a rebuild stays fast.
 Nothing runs `gradlew clean` or `mvn clean`: removing the ignored directories
 does the same without a build tool or the network.
 
@@ -57,8 +64,7 @@ transcript check applies, with a warning. Uncommitted changes do not matter,
 since only ignored directories are removed.
 
 Never removed: a directory that is tracked or holds a tracked file, one that
-lies inside another ignored directory (vendor/<package>/build is that package's
-source, not build output), one that holds a git repository (.git) anywhere inside,
+lies inside another ignored directory, one that holds a git repository (.git) anywhere inside,
 one with a mount at or below it,
 anything inside a nested repository, submodule or other worktree, and anything in
 a checkout whose work tree is not the directory git lists it at (core.worktree),
@@ -80,8 +86,8 @@ Options:
     --exclude DIR       Leave checkouts at or below DIR alone (repeatable)
     --apply             Remove the directories; without it, only print what
                         would be removed and how much space it would free
-    -q, --quiet         Print only the checkouts with something to remove, the
-                        warnings and the total
+    -q, --quiet         Print only the checkouts with something to remove, what
+                        was left alone, the warnings and the total
     -h, --help          Show this help
 
 Examples:
@@ -237,10 +243,15 @@ checkout_in_use() {
 #
 
 # Find the build output directories of a checkout. Fills REMOVABLE with the ones
-# to remove and KEPT_NOTES with why an ignored one stays. Returns non-zero when the tree
+# to remove, KEPT_NOTES with why an ignored one stays, and DATA_DIRS with the ones
+# that only have the name of build output (relative paths; DATA_GROUPS holds the
+# directory that makes each of them data, or nothing, and DATA_REASONS why). Returns non-zero when the tree
 # cannot be searched completely, so the caller skips the checkout.
 REMOVABLE=()
 KEPT_NOTES=()
+DATA_DIRS=()
+DATA_GROUPS=()
+DATA_REASONS=()
 # Dirs that would be removed but that this user cannot delete (needs-root), and the
 # command that would hand them back so a later run can remove them. Printed even with -q.
 SKIPPED_NOTES=()
@@ -249,8 +260,12 @@ find_removable() {
     local checkout="$1"
     REMOVABLE=()
     KEPT_NOTES=()
+    DATA_DIRS=()
+    DATA_GROUPS=()
+    DATA_REASONS=()
     SKIPPED_NOTES=()
     SUDO_HINTS=()
+    load_build_output_rules "$checkout" || return 1
 
     local -a find_names=(-name .git)
     local name
@@ -300,9 +315,19 @@ find_removable() {
                     # A source directory that happens to have this name; look inside it
                     queue+=("$candidate")
                     ;;
+                data-below:*)
+                    DATA_DIRS+=("$rel")
+                    DATA_GROUPS+=("${reason#data-below:}")
+                    DATA_REASONS+=("inside ${reason#data-below:}/, which git ignores or does not track")
+                    ;;
+                data:*)
+                    DATA_DIRS+=("$rel")
+                    DATA_GROUPS+=("")
+                    DATA_REASONS+=("${reason#data:}")
+                    ;;
                 inside-ignored:*)
-                    # Part of an ignored tree that is not build output itself (vendor/,
-                    # a dependency's own build/ dir): neither removed nor searched further
+                    # Part of other build output (.next/build): it goes with that or not at
+                    # all, so neither removed nor searched further
                     KEPT_NOTES+=("  ${DIM}kept${RESET} ${rel}/ (inside ignored ${reason#inside-ignored:}/)")
                     ;;
                 needs-root:*)
@@ -331,10 +356,21 @@ find_removable() {
         [[ "$inside" == true ]] || kept+=("$candidate")
     done
     REMOVABLE=("${kept[@]}")
+    local i
+    for i in "${!DATA_DIRS[@]}"; do
+        for root in "${nested_roots[@]}"; do
+            if [[ "${checkout}/${DATA_DIRS[$i]}" == "${root}/"* ]]; then
+                unset "DATA_DIRS[$i]" "DATA_GROUPS[$i]" "DATA_REASONS[$i]"
+                break
+            fi
+        done
+    done
 }
 
 # Print why a build-output directory must stay, or nothing when it may go:
-# "not-ignored", "tracked", "inside-ignored:<ancestor>", "needs-root: <why>", or a reason to show
+# "not-ignored", "tracked", "data:<why>" (not build output), "data-below:<ancestor>" (inside a
+# directory of data), "inside-ignored:<ancestor>", "needs-root: <why>", or a reason to show.
+# find_removable has called load_build_output_rules for the checkout.
 # Usage: removal_refusal <checkout> <relative_dir>
 removal_refusal() {
     local checkout="$1" rel="$2" status=0 tracked inner mounts
@@ -350,9 +386,15 @@ removal_refusal() {
         *) echo "git check-ignore failed"; return 0 ;;
     esac
 
+    local is_output=true
+    is_build_output "$rel" || is_output=false
+    if [[ -n "$BUILD_OUTPUT_DATA_DIR" ]]; then
+        echo "data-below:${BUILD_OUTPUT_DATA_DIR}"
+        return 0
+    fi
+
     # Only a directory that is itself the ignored entry counts. One whose parent is ignored
-    # too lies inside some other ignored tree, such as vendor/ of a PHP project, where
-    # vendor/<package>/build is that package's own source, not build output of this checkout.
+    # too lies inside some other build output here.
     # --no-index: matched by the ignore rules alone, so a force-added tracked file in vendor/
     # cannot make vendor/<package> look not ignored. A tracked dir that a pattern matches is
     # then skipped too, which errs on the safe side.
@@ -379,6 +421,10 @@ removal_refusal() {
     fi
     if [[ -n "$tracked" ]]; then
         echo "tracked"
+        return 0
+    fi
+    if [[ "$is_output" == false ]]; then
+        echo "data:${BUILD_OUTPUT_REFUSAL}"
         return 0
     fi
 
@@ -455,7 +501,52 @@ unreadable_summary() {
 TOTAL_BYTES=0
 TOTAL_DIRS=0
 TOTAL_SKIPPED=0
+TOTAL_DATA_BYTES=0
+TOTAL_DATA_DIRS=0
 FAILED=0
+
+# Print the absolute paths of every DATA_DIRS entry of a group, or the one given when it has
+# no group, NUL-terminated
+# Usage: data_group_paths <checkout> <group> <relative_dir>
+data_group_paths() {
+    local checkout="$1" group="$2" i
+    if [[ -z "$group" ]]; then
+        printf '%s\0' "${checkout}/$3"
+        return 0
+    fi
+    for i in "${!DATA_DIRS[@]}"; do
+        [[ "${DATA_GROUPS[$i]}" != "$group" ]] || printf '%s\0' "${checkout}/${DATA_DIRS[$i]}"
+    done
+}
+
+# Print what find_removable put into DATA_DIRS, also with -q: one line per directory, or
+# per group when one directory of data holds several of them (vendor/ can hold hundreds)
+# Usage: report_data_dirs <checkout>
+report_data_dirs() {
+    local checkout="$1" i group key bytes
+    local -A members=() seen=()
+    for i in "${!DATA_DIRS[@]}"; do
+        group="${DATA_GROUPS[$i]}"
+        key="/${group:-"${DATA_DIRS[$i]}"}"
+        members["$key"]=$(( ${members["$key"]:-0} + 1 ))
+    done
+    for i in "${!DATA_DIRS[@]}"; do
+        group="${DATA_GROUPS[$i]}"
+        key="/${group:-"${DATA_DIRS[$i]}"}"
+        [[ -z "${seen["$key"]:-}" ]] || continue
+        seen["$key"]=1
+        bytes=$({ data_group_paths "$checkout" "$group" "${DATA_DIRS[$i]}" | xargs -0 -r du -s -B1 -x -- 2>/dev/null || true; } | awk '{ s += $1 } END { printf "%.0f", s }')
+        [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+        if [[ "${members["$key"]}" -gt 1 ]]; then
+            printf '  left alone %s/ (%s): %s dirs in it are named like build output, but git ignores %s/ or does not track it\n' \
+                "${checkout}/${group}" "$(human_size "$bytes")" "${members["$key"]}" "$group"
+        else
+            printf '  left alone %s/ (%s): %s\n' "${checkout}/${DATA_DIRS[$i]}" "$(human_size "$bytes")" "${DATA_REASONS[$i]}"
+        fi
+        TOTAL_DATA_BYTES=$(( TOTAL_DATA_BYTES + bytes ))
+        TOTAL_DATA_DIRS=$(( TOTAL_DATA_DIRS + ${members["$key"]} ))
+    done
+}
 
 # Usage: clean_checkout <checkout> <state>
 clean_checkout() {
@@ -530,6 +621,7 @@ clean_checkout() {
         done
         TOTAL_SKIPPED=$(( TOTAL_SKIPPED + ${#SKIPPED_NOTES[@]} ))
     fi
+    report_data_dirs "$resolved"
     if [[ ${#REMOVABLE[@]} -eq 0 ]]; then
         info "${checkout}: stale since $(format_epoch "$last"), no build output to remove"
         for note in "${KEPT_NOTES[@]}"; do
@@ -552,6 +644,11 @@ clean_checkout() {
         done
         bytes=$(du -s -B1 -x -- "$dir" 2>/dev/null | cut -f1) || bytes=""
         [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+        # Measuring and removing the ones before took a while: ask again
+        if [[ "$DRY_RUN" == false ]] && ! { load_build_output_rules "$resolved" && is_build_output "${dir#"${resolved}/"}"; }; then
+            warn "  kept ${dir}, it is no longer build output"
+            continue
+        fi
         # A subshell, so a guard that dies stops only this directory
         if (safe_rm_rf "$dir" "$resolved"); then
             if [[ "$DRY_RUN" == true ]]; then
@@ -595,6 +692,10 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "Total: ${TOTAL_DIRS} dir(s), $(human_size "$TOTAL_BYTES") would be freed (${TOTAL_BYTES} bytes)${skipped_note}; dry run, pass --apply to remove"
 else
     echo "Total: ${TOTAL_DIRS} dir(s), $(human_size "$TOTAL_BYTES") freed (${TOTAL_BYTES} bytes)${skipped_note}"
+fi
+
+if [[ "$TOTAL_DATA_DIRS" -gt 0 ]]; then
+    echo "Left alone: ${TOTAL_DATA_DIRS} dir(s) named like build output that may hold data, $(human_size "$TOTAL_DATA_BYTES") (${TOTAL_DATA_BYTES} bytes)"
 fi
 
 if [[ "$FAILED" -gt 0 ]]; then
