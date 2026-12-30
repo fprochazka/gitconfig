@@ -1252,19 +1252,15 @@ list_worktree_keeper_files() {
         fi
     done
 
-    # A copy that is build output in the main checkout does not count: git wt-clean-builds may
-    # delete it there. The checkouts can differ in that, because the build file next to it may
-    # be on one branch only. For a symlink it does not matter, the worktree has no content there.
-    # The rules now loaded are the main checkout's.
-    if [[ -n "$main_root" && ${#candidates[@]} -gt 0 ]] && ! load_build_output_rules "$main_root"; then
+    # When what the comparison needs to know cannot be read, nothing counts as copied there
+    if [[ -n "$main_root" && ${#candidates[@]} -gt 0 ]] && ! _prepare_main_repo_comparison "$worktree_path" "$main_root"; then
         main_root=""
     fi
     local -A listed=()
     for entry in "${candidates[@]}"; do
         [[ -z "${listed["/$entry"]:-}" ]] || continue
         listed["/$entry"]=1
-        if [[ -n "$main_root" ]] && _is_same_as_main_repo "$worktree_path" "$main_root" "$entry" \
-            && { [[ -L "${worktree_path}/${entry}" ]] || ! is_build_output "$entry"; }; then
+        if [[ -n "$main_root" ]] && _is_same_as_main_repo "$entry"; then
             printf '%s\0' "$entry" >> "$discarded_file" || return 1
             continue
         fi
@@ -1275,24 +1271,106 @@ list_worktree_keeper_files() {
     rm -f -- "$raw_file" "$errors_file" "$expanded_file"
 }
 
-# True when deleting <rel> with the worktree loses nothing, because the main repo has it at the
-# same path with identical content, or because it is only a symlink to that path (warmup_worktree
-# links the directories of .idea/). GNU cmp -s returns at once for files of different sizes.
-_is_same_as_main_repo() {
-    local worktree_path="$1" main_root="$2" rel="$3" worktree_real main_real
-    local wt_file="${worktree_path}/${rel}" main_file="${main_root}/${rel}"
-    [[ -e "$main_file" || -L "$main_file" ]] || return 1
-    # A directory of the main repo can be a symlink into the worktree, and then both paths are
-    # the same file, which the removal deletes
-    worktree_real=$(realpath -e -- "$worktree_path") || return 1
-    main_real=$(realpath -m -- "$main_file") || return 1
-    [[ "$main_real" != "${worktree_real}/"* ]] || return 1
-    if [[ -L "$wt_file" ]]; then
-        [[ -e "$wt_file" && "$(realpath -e -- "$wt_file")" == "$main_real" ]] && return 0
-        [[ -L "$main_file" ]] && [[ "$(readlink -- "$wt_file")" == "$(readlink -- "$main_file")" ]]
-    else
-        [[ -f "$main_file" ]] && [[ ! -L "$main_file" ]] && cmp -s -- "$wt_file" "$main_file"
+# Set _LINKED_WORKTREES to the resolved paths of a repository's linked worktrees
+# Usage: _read_linked_worktrees <main_repo_root>
+_LINKED_WORKTREES=()
+_read_linked_worktrees() {
+    local list_file line path first=true
+    local -a lines=()
+    _LINKED_WORKTREES=()
+    make_temp_file list_file || return 1
+    git -C "$1" worktree list --porcelain -z > "$list_file" && printf '\0' >> "$list_file" || return 1
+    read_complete_list "$list_file" lines || return 1
+    for line in "${lines[@]}"; do
+        [[ "$line" == "worktree "* ]] || continue
+        # The first one is the main checkout
+        if [[ "$first" == true ]]; then
+            first=false
+            continue
+        fi
+        path=$(realpath -m -- "${line#worktree }") || return 1
+        _LINKED_WORKTREES+=("$path")
+    done
+    [[ "$first" == false ]]
+}
+
+# Set REPLY to the resolved path, also when it ends with a newline, which $(...) would drop
+_resolve_path() {
+    REPLY=""
+    IFS= read -r -d '' REPLY < <(realpath -z -m -- "$1") && [[ "$REPLY" == /* ]]
+}
+
+# Read once per listing what _is_same_as_main_repo needs: both checkouts resolved, the linked
+# worktrees, and the main checkout's build output rules, which replace those loaded before
+# Usage: _prepare_main_repo_comparison <worktree_path> <main_repo_root>
+_COMPARED_WORKTREE=""
+_COMPARED_MAIN=""
+declare -gA _COMPARED_MAIN_DIRS=()
+_prepare_main_repo_comparison() {
+    _COMPARED_MAIN_DIRS=()
+    _resolve_path "$1" || return 1
+    _COMPARED_WORKTREE="$REPLY"
+    _resolve_path "$2" || return 1
+    _COMPARED_MAIN="$REPLY"
+    _read_linked_worktrees "$2" && load_build_output_rules "$2"
+}
+
+# Set REPLY to the real path of a directory of the main checkout when copies in it stay there, or
+# to nothing. They do not when that path, which symlinks can lead elsewhere, lies outside the
+# main checkout, in a linked worktree, or in a repository of its own inside the main checkout,
+# which git wt-clean-builds may clean by that repository's rules. Remembered per directory.
+# Usage: _main_dir_of_copies <dir relative to the main checkout, "" for its root>
+_main_dir_of_copies() {
+    local key="/$1" dir linked
+    REPLY="${_COMPARED_MAIN_DIRS["$key"]:-}"
+    if [[ -z "$REPLY" ]]; then
+        _resolve_path "${_COMPARED_MAIN}/$1" || REPLY="-"
+        [[ "${REPLY}/" == "${_COMPARED_MAIN}/"* ]] || REPLY="-"
+        for linked in "${_LINKED_WORKTREES[@]}"; do
+            [[ "${REPLY}/" != "${linked}/"* ]] || REPLY="-"
+        done
+        dir="$REPLY"
+        while [[ "$dir" == "${_COMPARED_MAIN}/"* ]]; do
+            if [[ -e "${dir}/.git" || -L "${dir}/.git" ]]; then
+                REPLY="-"
+                break
+            fi
+            dir="${dir%/*}"
+        done
+        _COMPARED_MAIN_DIRS["$key"]="$REPLY"
     fi
+    [[ "$REPLY" != "-" ]] || REPLY=""
+}
+
+# True when deleting <rel> with the worktree loses nothing: it is only a symlink to the same path
+# in the main repo (warmup_worktree links the directories of .idea/) or the same symlink as
+# there, or the main repo has a copy with identical content that stays: see
+# _main_dir_of_copies, and it must not be build output of the main checkout, which
+# git wt-clean-builds may delete. (The checkouts can differ in that: the build file beside it may
+# be on one branch only.) GNU cmp -s returns at once for files of different sizes.
+# Call _prepare_main_repo_comparison first, in the same shell.
+# Usage: _is_same_as_main_repo <rel>
+_is_same_as_main_repo() {
+    local rel="$1" dir="" main_real
+    local wt_file="${_COMPARED_WORKTREE}/$1" main_file="${_COMPARED_MAIN}/$1"
+    [[ -e "$main_file" || -L "$main_file" ]] || return 1
+    if [[ -L "$wt_file" ]]; then
+        _resolve_path "$main_file" || return 1
+        main_real="$REPLY"
+        [[ "$main_real" != "${_COMPARED_WORKTREE}/"* ]] || return 1
+        if [[ -e "$wt_file" ]] && _resolve_path "$wt_file" && [[ "$REPLY" == "$main_real" ]]; then
+            return 0
+        fi
+        [[ -L "$main_file" ]] && [[ "$(readlink -- "$wt_file")" == "$(readlink -- "$main_file")" ]]
+        return
+    fi
+    [[ -f "$main_file" && ! -L "$main_file" ]] || return 1
+    [[ "$rel" != */* ]] || dir="${rel%/*}"
+    _main_dir_of_copies "$dir"
+    [[ -n "$REPLY" ]] || return 1
+    main_real="${REPLY}/${rel##*/}"
+    cmp -s -- "$wt_file" "$main_file" || return 1
+    ! is_build_output "${main_real#"${_COMPARED_MAIN}/"}"
 }
 
 # Print "<count> <newest_mtime_epoch> <discarded_count>" of a worktree's keeper

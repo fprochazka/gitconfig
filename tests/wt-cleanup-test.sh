@@ -298,6 +298,33 @@ git init -q "$main/.worktrees/orphan/clone"
 (cd "$main" && git-worktree-cleanup -n) > "$FIXTURES/log" 2>&1 < /dev/null || true
 check "the question about orphaned directories names a repository in them" grep -q "holds a git repository: $main/.worktrees/orphan/clone" "$FIXTURES/log"
 
+new_worktree copy-in-clone
+git init -q "$main/data/own-clone"
+put "$main/data/own-clone/dist/thesis" same
+put "$wt/data/own-clone/dist/thesis" same
+age "$wt" "$main"
+cleanup || true
+check "a copy inside a clone below the main checkout does not count" exists "$wt/data/own-clone/dist/thesis"
+
+# Symlinks in the main checkout: its "copy" is a file in another worktree, outside of every
+# checkout, or in its own build output
+new_worktree other-copy
+put "$wt/dist/thesis" same
+put "$FIXTURES/outside-copy/thesis" same
+put "$main/dist/thesis" same
+mv "$main/data" "$main/data-before"
+linked_wt="$wt"
+for target in "$linked_wt/dist" "$FIXTURES/outside-copy" "$main/dist"; do
+    new_worktree "linked-data-$(basename "$(dirname "$target")")"
+    put "$wt/data/thesis" same
+    ln -s "$target" "$main/data"
+    age "$wt" "$main"
+    cleanup || true
+    rm "$main/data"
+    check "a copy the main checkout only links to, in $(basename "$(dirname "$target")")/$(basename "$target"), does not count" exists "$wt/data/thesis"
+done
+mv "$main/data-before" "$main/data"
+
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"
 git init -q "$main"
