@@ -293,6 +293,11 @@ touch -d '-30 days' "$wt/tools/readme.txt"
 cleanup -n || true
 check "a dry run rewrites no index" test -z "$(find "$main/.git" -name index -newermt '-20 days')"
 
+put "$main/.worktrees/orphan/clone/file"
+git init -q "$main/.worktrees/orphan/clone"
+(cd "$main" && git-worktree-cleanup -n) > "$FIXTURES/log" 2>&1 < /dev/null || true
+check "the question about orphaned directories names a repository in them" grep -q "holds a git repository: $main/.worktrees/orphan/clone" "$FIXTURES/log"
+
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"
 git init -q "$main"

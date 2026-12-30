@@ -1503,12 +1503,14 @@ cleanup_orphaned_dirs() {
 
     # Collect known worktree paths from git, resolved, so a symlinked worktrees dir
     # (git stores the real path) does not make every live worktree look orphaned
+    local worktree_list
+    worktree_list=$(git worktree list --porcelain) || die "Cannot list the worktrees; no directory was checked"
     local -a known_paths=()
     while IFS= read -r line; do
         if [[ "$line" =~ ^worktree\ (.+)$ ]]; then
             known_paths+=("${BASH_REMATCH[1]}")
         fi
-    done < <(git worktree list --porcelain)
+    done <<< "$worktree_list"
     local -a known_resolved=()
     mapfile -d '' -t known_resolved < <(realpath -z -m -- "${known_paths[@]}")
     [[ ${#known_resolved[@]} -eq ${#known_paths[@]} ]] || die "Failed to resolve the registered worktree paths"
@@ -1583,11 +1585,13 @@ cleanup_orphaned_dirs() {
     # Without git nothing tells which of their files matter, so say how much there is
     local content
     for dir in "${orphaned[@]}"; do
+        find_nested_repos "$(dirname -- "$dir")" "$(basename -- "$dir")/" || NESTED_REPOS=("(cannot be searched completely)")
         if content=$(find -P "$dir" ! -type d -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { printf "%d files, %.0f", NR, s }'); then
             printf '  %s/ (%s)\n' "$dir" "${content% *} $(numfmt --to=iec --suffix=B -- "${content##* }")"
         else
             printf '  %s/ (cannot be read completely)\n' "$dir"
         fi
+        [[ ${#NESTED_REPOS[@]} -eq 0 ]] || printf '    holds a git repository: %s\n' "${NESTED_REPOS[@]}"
     done
     echo ""
     ask remove-orphans "Remove all orphaned directories? [y/N]: " "nothing was removed"
