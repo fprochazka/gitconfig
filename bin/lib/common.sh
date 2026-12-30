@@ -1019,11 +1019,14 @@ list_worktree_keeper_files() {
     return "$failed"
 }
 
-# True when <rel> exists in the main repo with identical content (or symlink target).
+# True when <rel> exists in the main repo with identical content (or symlink target), as a
+# file of its own: a directory of the main repo can be a symlink into the worktree, and then
+# both paths are the same file, which the removal deletes.
 # GNU cmp -s returns at once for regular files of different sizes.
 _is_same_as_main_repo() {
     local worktree_path="$1" main_root="$2" rel="$3"
     local wt_file="${worktree_path}/${rel}" main_file="${main_root}/${rel}"
+    [[ ! "${wt_file%/*}" -ef "${main_file%/*}" ]] || return 1
     if [[ -L "$wt_file" ]]; then
         [[ -L "$main_file" ]] && [[ "$(readlink "$wt_file")" == "$(readlink "$main_file")" ]]
     else
