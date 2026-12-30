@@ -248,6 +248,45 @@ cleanup || true
 rm "$FIXTURES/stubs/cp"
 check "a tracked file edited while the kept files are copied stops the removal" exists "$wt/tools/readme.txt"
 
+new_worktree looks-bare
+put "$wt/tools/objects/a"
+put "$wt/tools/refs/b"
+git -C "$wt" add tools && git -C "$wt" commit -qm folders && git -C "$main" merge -q looks-bare
+put "$wt/tools/notes.txt"
+age "$wt"
+cleanup || true
+check "a source folder with objects/ and refs/ is no repository: the worktree goes" missing "$wt/.git"
+check "... and the file beside them stays" exists "$wt/tools/notes.txt"
+
+new_worktree clone-in-both
+git init -q "$main/data/clone"
+put "$main/data/clone/readme.txt"
+git -C "$main/data/clone" add . && git -C "$main/data/clone" commit -qm initial
+mkdir -p "$wt/data" && cp -a "$main/data/clone" "$wt/data/"
+git -C "$wt/data/clone" commit -q --allow-empty -m "local work"
+age "$wt" "$main"
+cleanup || true
+check "a clone that shares files with the one in the main checkout stays a repository" test "$(git -C "$wt/data/clone" log -1 --format=%s)" = "local work"
+git clone -q --bare "$FIXTURES/library" "$main/data/both.git"
+new_worktree bare-in-both
+mkdir -p "$wt/data" && cp -a "$main/data/both.git" "$wt/data/"
+put "$wt/data/both.git/hooks/own-hook"
+age "$wt" "$main"
+cleanup || true
+check "... and a bare one too, when only a hook differs" exists "$wt/data/both.git/HEAD"
+
+new_worktree holds-clones
+git clone -q "$FIXTURES/library" "$wt/data/clone"
+git -C "$wt/data/clone" remote remove origin && git -C "$wt/data/clone" pack-refs --all
+age "$wt"
+cleanup || true
+check "a clone worth keeping stays a repository" test "$(git -C "$wt/data/clone" rev-parse --show-toplevel)" = "$wt/data/clone"
+new_worktree holds-bare
+git clone -q --bare "$FIXTURES/library" "$wt/data/bare.git"
+age "$wt"
+cleanup || true
+check "... and a bare one too" test "$(git -C "$wt/data/bare.git" rev-parse --is-bare-repository)" = true
+
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"
 git init -q "$main"

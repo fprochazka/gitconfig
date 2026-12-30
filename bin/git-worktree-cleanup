@@ -1244,6 +1244,31 @@ remove_worktree() {
         fi
     fi
 
+    # A repository does not survive being kept in place: only files are kept, and git takes one
+    # without its empty directories (refs/, after the refs were packed) for none; and the files
+    # the main checkout has too, .git/HEAD perhaps, are not kept at all. So stop when a kept file
+    # lies anywhere in a repository, bare ones included.
+    local -a kept_repos=()
+    local -A dirs_seen=()
+    local kept dir
+    for kept in "${keepers[@]}"; do
+        while [[ "$kept" == */* ]]; do
+            kept="${kept%/*}"
+            [[ -z "${dirs_seen["/$kept"]:-}" ]] || break
+            dirs_seen["/$kept"]=1
+            [[ "/$kept/" != */.git/* ]] || continue # named by the directory around it
+            dir="${selected_path}/${kept}"
+            if [[ -e "${dir}/.git" || -L "${dir}/.git" || ( -d "${dir}/objects" && -d "${dir}/refs" && -e "${dir}/HEAD" ) ]]; then
+                kept_repos+=("$dir")
+            fi
+        done
+    done
+    if [[ ${#kept_repos[@]} -gt 0 ]]; then
+        warn "The files worth keeping contain a git repository, which would not survive being kept in place:"
+        printf '  %s\n' "${kept_repos[@]}" >&2
+        die "Its files worth keeping lie in a git repository, move or delete that first; this worktree was not removed"
+    fi
+
     local remove_error=""
     local keep_files=false
     if [[ ${#keepers[@]} -gt 0 ]]; then
