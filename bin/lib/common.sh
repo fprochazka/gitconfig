@@ -1503,6 +1503,21 @@ _manifest_of_tree() {
     (cd "$1" && find . -mindepth 1 \( -type f -o -type l \) -printf '%p\t%s\0') | sort -z
 }
 
+# Print which file each path is, NUL-delimited and sorted, to compare hard links with their
+# originals: the inode of a file, the target of a symlink
+# Usage: _identity_of_tree <root>; _identity_of_paths <root> <rel_path>...
+_identity_of_tree() {
+    (cd -- "$1" && find . -mindepth 1 \( -type f -printf '%p\t%D:%i\0' -o -type l -printf '%p\t%l\0' \)) | LC_ALL=C sort -z
+}
+_identity_of_paths() {
+    local root="$1"
+    shift
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    (cd -- "$root" && printf './%s\0' "$@" \
+        | xargs -0 -r bash -c 'find "$@" -maxdepth 0 \( -type f -printf "%p\t%D:%i\0" -o -type l -printf "%p\t%l\0" \)' _) \
+        | LC_ALL=C sort -z
+}
+
 # True when <dst>/<rel> would be created inside <dst>: the deepest existing
 # ancestor of its parent directory resolves inside <dst>, so no symlinked
 # directory (e.g. one warmup copied from the main repo) leads the move elsewhere

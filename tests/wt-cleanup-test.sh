@@ -206,6 +206,48 @@ age "$wt"
 cleanup || true
 check "a worktree with an ignored out folder without a build file in a submodule is left alone" exists "$wt/library/out/image.png"
 
+new_worktree replaced-late
+put "$wt/data/plan.md" old
+age "$wt"
+cat > "$FIXTURES/stubs/git" <<STUB
+#!/bin/bash
+if [[ " \$* " == *" --untracked-files=no "* ]] && compgen -G "$FIXTURES/.worktree-keep.*/data/plan.md" > /dev/null; then
+    echo new > "$wt/data/.saving" && mv "$wt/data/.saving" "$wt/data/plan.md"
+fi
+exec "$real_git" "\$@"
+STUB
+chmod +x "$FIXTURES/stubs/git"
+cleanup || true
+rm "$FIXTURES/stubs/git"
+check "a kept file replaced after it was copied keeps its new content" test "$(cat "$wt/data/plan.md")" = new
+
+# Something changes while the force question waits, or while the kept files are copied: a git
+# and a cp that do it when they are called
+new_worktree submodule-late
+git -C "$wt" submodule --quiet update --init library
+age "$wt"
+cat > "$FIXTURES/stubs/git" <<STUB
+#!/bin/bash
+[[ " \$* " != *" worktree remove $wt "* ]] || { mkdir -p "$wt/library/out"; echo new > "$wt/library/out/late"; }
+exec "$real_git" "\$@"
+STUB
+chmod +x "$FIXTURES/stubs/git"
+(cd "$wt" && printf 'y\ny\ny\n' | git-worktree-cleanup) > "$FIXTURES/log" 2>&1 || true
+rm "$FIXTURES/stubs/git"
+check "a file written into a submodule while the force question waits stops the removal" exists "$wt/library/out/late"
+
+new_worktree tracked-late
+put "$wt/data/out/image.png"
+age "$wt"
+cat > "$FIXTURES/stubs/cp" <<STUB
+#!/bin/bash
+/usr/bin/cp "\$@" && echo edited > "$wt/tools/readme.txt"
+STUB
+chmod +x "$FIXTURES/stubs/cp"
+cleanup || true
+rm "$FIXTURES/stubs/cp"
+check "a tracked file edited while the kept files are copied stops the removal" exists "$wt/tools/readme.txt"
+
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"
 git init -q "$main"

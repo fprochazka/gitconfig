@@ -313,6 +313,16 @@ remove_worktree_keeping_files() {
         die "The copy of the kept files does not match the originals; the worktree was not removed. Copy: $tmp"
     fi
 
+    # Copying may have taken a while too
+    (require_worktree_unchanged "$wt" "$main_worktree" "$@") || die "The worktree changed while its files were copied; it was not removed. Copy (hard links): $tmp"
+
+    # That check compares names. A file saved by replacing it (editors do) is another file now,
+    # and the copy has the old content; one written in place is the same file as the copy.
+    if ! _identity_of_tree "$tmp" > "$manifest" || [[ ! -s "$manifest" ]] || ! cmp -s "$manifest" <(_identity_of_paths "$wt" "$@"); then
+        die "A kept file was replaced while the files were copied; the worktree was not removed, its files are the current ones. Outdated copy: $tmp"
+    fi
+    _manifest_of_tree "$tmp" > "$manifest" || die "Cannot list the copy; the worktree was not removed. Copy: $tmp"
+
     set_interrupt_note "The kept files of $wt are in $tmp (some may already be back in $wt)"
 
     if ! git worktree remove --force "$wt"; then
@@ -356,51 +366,93 @@ remove_worktree_keeping_files() {
     fi
 }
 
-# Print what a forced removal of a worktree would lose besides unversioned files:
+# Set UNSAVED_STATE to what a forced removal of a worktree would lose besides unversioned files:
 # changes to tracked files, an operation in progress, files git was told to
 # ignore changes of (skip-worktree, assume-unchanged), and commits no branch,
-# tag or remote reaches. Prints nothing when clean; a check that cannot run
-# prints a line too, so the caller asks before removing.
-# Usage: worktree_unsaved_state <worktree_path>
-worktree_unsaved_state() {
-    local wt="$1"
-    local status
-    status=$(git -C "$wt" status --porcelain --untracked-files=no) || { echo "  cannot read git status"; return 0; }
-    [[ -z "$status" ]] || printf '%s\n' "$status" | sed 's/^/  /'
+# tag or remote reaches. Empty when clean; a check that cannot run
+# adds a line too, so the caller asks before removing.
+# Usage: read_unsaved_state <worktree_path>
+UNSAVED_STATE=""
+read_unsaved_state() {
+    local wt="$1" output line
+    UNSAVED_STATE=""
+    if output=$(git -C "$wt" status --porcelain --untracked-files=no); then
+        while IFS= read -r line; do
+            [[ -z "$line" ]] || UNSAVED_STATE+="  ${line}"$'\n'
+        done <<< "$output"
+    else
+        UNSAVED_STATE+="  cannot read git status"$'\n'
+    fi
 
     local state state_path
-    if git -C "$wt" rev-parse --path-format=absolute --git-path HEAD >/dev/null 2>&1; then
-        for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
-            state_path=$(git -C "$wt" rev-parse --path-format=absolute --git-path "$state" 2>/dev/null) || continue
-            [[ ! -e "$state_path" ]] || echo "  operation in progress: ${state}"
-        done
-    else
-        echo "  cannot check for operations in progress (git too old?)"
-    fi
+    for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+        if ! state_path=$(git -C "$wt" rev-parse --path-format=absolute --git-path "$state" 2>/dev/null); then
+            UNSAVED_STATE+="  cannot check for operations in progress (git too old?)"$'\n'
+            break
+        fi
+        [[ ! -e "$state_path" ]] || UNSAVED_STATE+="  operation in progress: ${state}"$'\n'
+    done
 
     # ls-files -v tags skip-worktree files with S and assume-unchanged ones in lowercase
-    local flagged
-    if flagged=$(git -C "$wt" ls-files -v); then
-        printf '%s\n' "$flagged" | awk '/^S / { print "  skip-worktree: " substr($0, 3) } /^[a-z] / { print "  assume-unchanged: " substr($0, 3) }'
+    if output=$(git -C "$wt" ls-files -v); then
+        while IFS= read -r line; do
+            case "$line" in
+                "S "*) UNSAVED_STATE+="  skip-worktree: ${line:2}"$'\n' ;;
+                [[:lower:]]" "*) UNSAVED_STATE+="  assume-unchanged: ${line:2}"$'\n' ;;
+            esac
+        done <<< "$output"
     else
-        echo "  cannot check for skip-worktree and assume-unchanged files"
+        UNSAVED_STATE+="  cannot check for skip-worktree and assume-unchanged files"$'\n'
     fi
 
-    local unreachable
-    if unreachable=$(git -C "$wt" rev-list --count HEAD --not --branches --tags --remotes 2>/dev/null); then
-        [[ "$unreachable" -eq 0 ]] || echo "  ${unreachable} commits at HEAD are on no branch, tag or remote"
+    if output=$(git -C "$wt" rev-list --count HEAD --not --branches --tags --remotes 2>/dev/null); then
+        [[ "$output" == 0 ]] || UNSAVED_STATE+="  ${output} commits at HEAD are on no branch, tag or remote"$'\n'
     else
-        echo "  cannot check for commits only reachable from HEAD"
+        UNSAVED_STATE+="  cannot check for commits only reachable from HEAD"$'\n'
     fi
-    return 0
+    UNSAVED_STATE="${UNSAVED_STATE%$'\n'}"
 }
 
-# Print the newest mtime (epoch) of the given files under a root, 0 when none
+# Set NESTED_REPOS to the git repositories in the directories among some relative paths.
+# Fails when one of them cannot be searched completely.
+# Usage: find_nested_repos <worktree_path> <relative_path>...
+NESTED_REPOS=()
+find_nested_repos() {
+    local wt="$1" entry dir found_file
+    shift
+    NESTED_REPOS=()
+    # Without any directory that lies inside another listed one, so nothing is walked twice
+    local -A listed=()
+    local -a found=()
+    for entry in "$@"; do
+        [[ "$entry" != */ ]] || listed["/${entry%/}"]=1
+    done
+    make_temp_file found_file || return 1
+    for entry in "$@"; do
+        entry="${entry%/}"
+        [[ -n "${listed["/$entry"]:-}" && -d "${wt}/${entry}" && ! -L "${wt}/${entry}" ]] || continue
+        dir="$entry"
+        while [[ "$dir" == */* ]]; do
+            dir="${dir%/*}"
+            [[ -z "${listed["/$dir"]:-}" ]] || continue 2
+        done
+        # -P: never follow symlinks; prune at the first .git of each nested repo
+        if ! find -P "${wt}/${entry}" -name .git -prune -printf '%h\0' > "$found_file" \
+            || ! printf '\0' >> "$found_file" || ! read_complete_list "$found_file" found; then
+            warn "Could not search ${wt}/${entry} for nested repositories"
+            return 1
+        fi
+        NESTED_REPOS+=("${found[@]}")
+    done
+    rm -f -- "$found_file"
+}
+
+# Print the newest mtime (epoch) of the given files under a root; fails when one cannot be read
 # Usage: newest_mtime <root> <rel_path>...
 newest_mtime() {
     local root="$1"
     shift
-    { (cd -- "$root" && printf '%s\0' "$@" | xargs -0 -r stat -c '%Y' -- 2>/dev/null) || true; } \
+    (cd -- "$root" && printf '%s\0' "$@" | xargs -0 -r stat -c '%Y' -- 2>/dev/null) \
         | awk 'BEGIN { max = 0 } { if ($1 > max) max = $1 } END { print max }'
 }
 
@@ -1054,20 +1106,26 @@ check_recent_session_activity() {
     warn "Claude session activity in this worktree ${when}${own_session:+ (other than this session)}; a session may still be working here."
 }
 
-# Die unless the unversioned files worth keeping are still the ones found before the
-# prompts, which may have waited a while: a new one would be deleted without a word
-# Usage: require_keepers_unchanged <worktree_path> <main_worktree> <rel_path>...
-require_keepers_unchanged() {
+# Die unless a worktree still is as it was before the prompts and the copying, which may have
+# taken a while: the same unversioned files worth keeping, the same unsaved state, submodules
+# and nested repositories (EXPECTED_STATE). Whatever is new nobody has agreed to lose.
+# Usage: require_worktree_unchanged <worktree_path> <main_worktree> <kept_rel_path>...
+EXPECTED_STATE=""
+require_worktree_unchanged() {
     local wt="$1" main_worktree="$2"
     shift 2
+    local discarded_file
+    local -a now_discarded=()
+    make_temp_file discarded_file || die "Failed to create a temp file; nothing was removed"
     local now_file path changed=""
     local -a now=()
     local -A before=()
     make_temp_file now_file || die "Failed to create a temp file; nothing was removed"
-    if ! list_worktree_keeper_files "$wt" "$main_worktree" > "$now_file" || ! read_complete_list "$now_file" now; then
+    if ! list_worktree_keeper_files "$wt" "$main_worktree" "$discarded_file" > "$now_file" \
+        || ! read_complete_list "$now_file" now || ! read_complete_list "$discarded_file" now_discarded; then
         die "Could not list all unversioned files of $wt again (see above); nothing was removed"
     fi
-    rm -f -- "$now_file"
+    rm -f -- "$now_file" "$discarded_file"
     for path in "$@"; do before["/$path"]=1; done
     for path in "${now[@]}"; do
         if [[ -n "${before["/$path"]:-}" ]]; then
@@ -1084,6 +1142,22 @@ require_keepers_unchanged() {
         printf '%s' "$changed" >&2
         die "Nothing was removed; run it again"
     fi
+
+    find_nested_repos "$wt" "${now_discarded[@]}" || die "Nothing was removed"
+    verify_worktree_submodules "$wt" || true
+    read_unsaved_state "$wt"
+    if [[ "$(worktree_state_text)" != "$EXPECTED_STATE" ]]; then
+        warn "The submodules, nested repositories or unsaved changes are no longer the ones checked before. Now:"
+        worktree_state_text >&2
+        die "Nothing was removed; run it again"
+    fi
+}
+
+# Print what verify_worktree_submodules, find_nested_repos and read_unsaved_state found last
+worktree_state_text() {
+    printf 'submodules:\n%s\n%s\nnested repositories:\n' "$SUBMODULE_REPORT" "$SUBMODULE_PROBLEMS"
+    [[ ${#NESTED_REPOS[@]} -eq 0 ]] || printf '  %q\n' "${NESTED_REPOS[@]}"
+    printf 'unsaved:\n%s\n' "$UNSAVED_STATE"
 }
 
 # Remove a worktree and optionally its branch. When the worktree has keeper
@@ -1159,40 +1233,12 @@ remove_worktree() {
 
     # A nested repository (a clone under build/, node_modules/, out/ ...) is never
     # build output: deleting it with the worktree needs an explicit yes
+    NESTED_REPOS=()
     if [[ ${#discarded[@]} -gt 0 ]]; then
-        # Discarded directories, without any that lies inside another listed one,
-        # so nothing is walked or reported twice
-        local -a search_dirs=()
-        local entry outer inside
-        for entry in "${discarded[@]}"; do
-            [[ "$entry" == */ ]] || continue
-            [[ -d "${selected_path}/${entry}" && ! -L "${selected_path}/${entry%/}" ]] || continue
-            inside=false
-            for outer in "${discarded[@]}"; do
-                if [[ "$outer" == */ && "$outer" != "$entry" && "$entry" == "$outer"* ]]; then
-                    inside=true
-                    break
-                fi
-            done
-            [[ "$inside" == true ]] || search_dirs+=("${entry%/}")
-        done
-
-        # -P: never follow symlinks; prune at the first .git of each nested repo.
-        # Fails closed: a directory that cannot be fully searched stops the run.
-        local -a nested_repos=() found=()
-        local found_file
-        make_temp_file found_file || die "Failed to create a temp file; this worktree was not removed"
-        for entry in "${search_dirs[@]}"; do
-            if ! find -P "${selected_path}/${entry}" -name .git -prune -printf '%h\0' > "$found_file" || ! printf '\0' >> "$found_file" || ! read_complete_list "$found_file" found; then
-                rm -f -- "$found_file"
-                die "Could not search ${selected_path}/${entry} for nested repositories (see above); this worktree was not removed"
-            fi
-            nested_repos+=("${found[@]}")
-        done
-        rm -f -- "$found_file"
-        if [[ ${#nested_repos[@]} -gt 0 ]]; then
+        find_nested_repos "$selected_path" "${discarded[@]}" || die "This worktree was not removed"
+        if [[ ${#NESTED_REPOS[@]} -gt 0 ]]; then
             warn "These directories deleted with the worktree contain a git repository:"
-            printf '  %s\n' "${nested_repos[@]}"
+            printf '  %s\n' "${NESTED_REPOS[@]}"
             ask delete-nested-repos "Delete them with the worktree? [y/N]: " "this worktree was not removed"
             [[ "$ASK_ANSWER" =~ ^[Yy]$ ]] || die "Aborted; this worktree was not removed."
         fi
@@ -1209,12 +1255,12 @@ remove_worktree() {
 
         # A Claude session or an editor may still be writing here; asked even under "yes for all"
         local newest age
-        newest=$(newest_mtime "$selected_path" "${keepers[@]}")
+        newest=$(newest_mtime "$selected_path" "${keepers[@]}") || newest=$(date +%s)
         age=$(( $(date +%s) - newest ))
-        if [[ "$newest" -gt 0 ]] && [[ "$age" -lt "$RECENT_WRITE_SECONDS" ]] \
+        if [[ "$age" -lt "$RECENT_WRITE_SECONDS" ]] \
             && [[ "$ASSUME_YES" == true && "$OWN_SESSION_ONLY" == true ]]; then
             echo "The newest of these files was written ${age} s ago; no Claude session other than this one was active here, so they count as its own (--yes-safe)."
-        elif [[ "$newest" -gt 0 ]] && [[ "$age" -lt "$RECENT_WRITE_SECONDS" ]]; then
+        elif [[ "$age" -lt "$RECENT_WRITE_SECONDS" ]]; then
             warn "The newest of these files was written ${age} s ago; something (a Claude session?) may still be writing in this worktree."
             ask recent-write "Continue removing it? [y/N]: " "this worktree was not removed"
             [[ "$ASK_ANSWER" =~ ^[Yy]$ ]] || die "Aborted; this worktree was not removed."
@@ -1237,7 +1283,9 @@ remove_worktree() {
 
     # Changes a forced removal would discard, including ones git status does not show
     local unsaved
-    unsaved=$(worktree_unsaved_state "$selected_path")
+    read_unsaved_state "$selected_path"
+    unsaved="$UNSAVED_STATE"
+    EXPECTED_STATE=$(worktree_state_text)
     if [[ -n "$unsaved" ]]; then
         warn "Worktree has unsaved state that removing it discards:"
         echo "$unsaved"
@@ -1247,7 +1295,7 @@ remove_worktree() {
 
     if [[ "$keep_files" == true ]]; then
         # Files that appeared or vanished while the prompts waited would not be kept
-        require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
+        require_worktree_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
         remove_worktree_keeping_files "$selected_path" "$main_worktree" "${keepers[@]}"
         # The directory stays, so its Claude Code project entry stays too
     else
@@ -1276,7 +1324,7 @@ remove_worktree() {
             fi
         else
             # Not only before a force: a plain removal deletes ignored files too
-            require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
+            require_worktree_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
 
             # Re-check right before the removal: the prompts above may have waited a while
             require_no_mounts "$selected_path" "remove $selected_path"
@@ -1292,7 +1340,7 @@ remove_worktree() {
                 fi
                 ask force-remove "Force remove? [y/N]: " "this worktree was not removed"
                 if [[ "$ASK_ANSWER" =~ ^[Yy]$ ]]; then
-                    require_keepers_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
+                    require_worktree_unchanged "$selected_path" "$main_worktree" "${keepers[@]}"
                     # git worktree remove --force does not stop at mount points
                     require_no_mounts "$selected_path" "force-remove $selected_path"
                     git worktree remove --force "$selected_path"
