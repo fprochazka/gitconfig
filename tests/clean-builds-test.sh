@@ -54,6 +54,45 @@ chmod 000 "$unreadable/dist"
 (cd "$unreadable" && git-worktree-clean-builds -q --apply) > /dev/null 2>&1 || true
 check "stays: a dist folder it cannot read" exists "$unreadable/dist"
 
+killed="$FIXTURES/killed"
+new_repo "$killed"
+git init -q "$killed/node_modules/clone"
+age "$killed"
+cat > "$FIXTURES/stubs/dirname" <<'STUB'
+#!/bin/bash
+[[ "$*" != "-- node_modules" ]] || { kill -9 $PPID; exit 1; }
+exec /usr/bin/dirname "$@"
+STUB
+chmod +x "$FIXTURES/stubs/dirname"
+(cd "$killed" && git-worktree-clean-builds --apply) > /dev/null 2>&1 || true
+rm "$FIXTURES/stubs/dirname"
+check "stays: a folder whose check was killed" exists "$killed/node_modules/clone"
+
+magic="$FIXTURES/magic"
+new_repo "$magic"
+put "$magic/.gitignore" /build/
+put "$magic/:/package.json" '{}'
+git -C "$magic" --literal-pathspecs add . && git -C "$magic" commit -qm magic
+put "$magic/build/a"
+put "$magic/:/build/notes"
+age "$magic"
+(cd "$magic" && git-worktree-clean-builds --apply) > /dev/null 2>&1 || true
+check "stays: a folder git does not ignore, below a directory named :" exists "$magic/:/build/notes"
+check "goes: the ignored folder with the same path from the top" missing "$magic/build"
+
+partly="$FIXTURES/partly"
+new_repo "$partly"
+printf 'data/*\n!data/package.json\nlogs/**\n!logs/package.json\n' > "$partly/.gitignore"
+put "$partly/data/package.json" '{}'
+put "$partly/logs/package.json" '{}'
+git -C "$partly" add . && git -C "$partly" commit -qm partly
+put "$partly/data/dist/render.png"
+put "$partly/logs/dist/render.png"
+age "$partly"
+(cd "$partly" && git-worktree-clean-builds --apply) > /dev/null 2>&1 || true
+check "stays: dist in a folder ignored as data/* but for its package.json" exists "$partly/data/dist"
+check "stays: dist in a folder ignored as logs/** but for its package.json" exists "$partly/logs/dist"
+
 # A bin/ whose library is older than the rule
 mkdir -p "$FIXTURES/old-bin/lib"
 cp "$BIN/git-worktree-clean-builds" "$FIXTURES/old-bin/"

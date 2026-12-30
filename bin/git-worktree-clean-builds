@@ -306,9 +306,9 @@ find_removable() {
             [[ "$inside" == false ]] || continue
 
             rel="${candidate#"${checkout}/"}"
-            reason=$(removal_refusal "$checkout" "$rel")
-            case "$reason" in
-                "")
+            reason=$(removal_verdict "$checkout" "$rel") || reason=""
+            case "${reason:=the check did not finish}" in
+                ok)
                     REMOVABLE+=("$candidate")
                     ;;
                 not-ignored|tracked)
@@ -367,19 +367,21 @@ find_removable() {
     done
 }
 
-# Print why a build-output directory must stay, or nothing when it may go:
+# Print "ok" when a build-output directory may go, after every check passed, or why it must stay:
 # "not-ignored", "tracked", "data:<why>" (not build output), "data-below:<ancestor>" (inside a
 # directory of data), "inside-ignored:<ancestor>", "needs-root: <why>", or a reason to show.
 # find_removable has called load_build_output_rules for the checkout.
-# Usage: removal_refusal <checkout> <relative_dir>
-removal_refusal() {
+# Anything but "ok" with status 0, an empty answer included, means it stays.
+# Usage: removal_verdict <checkout> <relative_dir>
+removal_verdict() {
     local checkout="$1" rel="$2" status=0 tracked inner mounts
     # safe_rm_rf refuses such a path; report the directory as kept instead of failed
     if [[ "$rel" == *$'\n'* ]]; then
         echo "its path holds a newline"
         return 0
     fi
-    git -C "$checkout" check-ignore -q -- "$rel" 2>/dev/null || status=$?
+    # The "./" keeps a name such as ":" from being read as pathspec magic
+    _git_plain_paths -C "$checkout" check-ignore -q -- "./$rel" 2>/dev/null || status=$?
     case "$status" in
         0) ;;
         1) echo "not-ignored"; return 0 ;;
@@ -402,7 +404,7 @@ removal_refusal() {
     parent=$(dirname -- "$rel")
     while [[ "$parent" != "." ]]; do
         status=0
-        git -C "$checkout" check-ignore --no-index -q -- "$parent" 2>/dev/null || status=$?
+        _git_plain_paths -C "$checkout" check-ignore --no-index -q -- "./$parent" 2>/dev/null || status=$?
         case "$status" in
             0) ancestor="$parent" ;;
             1) ;;
@@ -415,7 +417,7 @@ removal_refusal() {
         return 0
     fi
 
-    if ! tracked=$(GIT_LITERAL_PATHSPECS=1 git -C "$checkout" ls-files -- "${rel}/" 2>/dev/null); then
+    if ! tracked=$(_git_plain_paths --literal-pathspecs -C "$checkout" ls-files -- "${rel}/" 2>/dev/null); then
         echo "git ls-files failed"
         return 0
     fi
@@ -477,6 +479,7 @@ removal_refusal() {
         echo "needs-root: a sticky directory in it holds entries of other users (${blocked#"${checkout}/"})"
         return 0
     fi
+    echo ok
 }
 
 # Describe the dirs inside a tree that this user cannot read or search, for a needs-root
