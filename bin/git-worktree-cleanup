@@ -21,6 +21,10 @@ source "${SCRIPT_DIR}/lib/vcs-hosting.sh"
 # git already chdir'd to the worktree's top level, so discovery finds the same repo.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 
+# git status must not refresh an index: -n and -l change nothing, and a rewritten index makes a
+# worktree look touched just now
+export GIT_OPTIONAL_LOCKS=0
+
 # --dry-run: print every removal and move instead of doing it (read by safe_rm_rf/mutate)
 DRY_RUN=false
 

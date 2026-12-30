@@ -287,6 +287,12 @@ age "$wt"
 cleanup || true
 check "... and a bare one too" test "$(git -C "$wt/data/bare.git" rev-parse --is-bare-repository)" = true
 
+new_worktree dry-run
+age "$wt" "$main"
+touch -d '-30 days' "$wt/tools/readme.txt"
+cleanup -n || true
+check "a dry run rewrites no index" test -z "$(find "$main/.git" -name index -newermt '-20 days')"
+
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"
 git init -q "$main"
