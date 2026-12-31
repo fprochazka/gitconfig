@@ -128,6 +128,24 @@ age "$partly"
 check "stays: dist in a folder ignored as data/* but for its package.json" exists "$partly/data/dist"
 check "stays: dist in a folder ignored as logs/** but for its package.json" exists "$partly/logs/dist"
 
+# .idea/ is nobody's build output, also when folders in it have such a name and a build file beside
+ide="$FIXTURES/ide"
+new_repo "$ide"
+printf 'node_modules/\ndist/\nbuild/\n.gradle/\n.venv/\n.idea/*\n!.idea/package.json\n' > "$ide/.gitignore"
+put "$ide/.idea/package.json" '{}'
+git -C "$ide" add . && git -C "$ide" commit -qm ide
+git -C "$ide" worktree add -q "$FIXTURES/ide-wt" -b ide-wt
+for checkout in "$ide" "$FIXTURES/ide-wt"; do
+    for file in workspace.xml shelf/a.patch build/a dist/a node_modules/a .gradle/a .venv/a; do put "$checkout/.idea/$file"; done
+    put "$checkout/dist/a"
+done
+age "$ide" "$FIXTURES/ide-wt"
+idea_state() { find "$ide/.idea" "$FIXTURES/ide-wt/.idea" -printf '%p %y %i %s %T@\n' | LC_ALL=C sort; }
+idea_before=$(idea_state)
+(cd "$ide" && git-worktree-clean-builds --all-worktrees --apply) > /dev/null 2>&1
+check "goes: the dist beside .idea/" test ! -e "$ide/dist" -a ! -e "$FIXTURES/ide-wt/dist"
+check "stays as it is: .idea/ of the main checkout and of a worktree" test "$(idea_state)" = "$idea_before"
+
 # A bin/ whose library is older than the rule
 mkdir -p "$FIXTURES/old-bin/lib"
 cp "$BIN/git-worktree-clean-builds" "$FIXTURES/old-bin/"

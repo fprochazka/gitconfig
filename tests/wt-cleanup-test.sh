@@ -35,17 +35,6 @@ put "$main/settings.local" same
 check "a worktree with only build output and copies goes" cleanup
 check "... completely" missing "$wt"
 
-new_worktree local-data-sources
-put "$wt/.idea/dataSources.local.xml"
-cleanup || true
-check "a worktree with only the local data source state goes completely" missing "$wt"
-
-new_worktree data-sources
-put "$wt/.idea/dataSources.xml"
-put "$wt/.idea/dataSources.local.xml"
-cleanup || true
-check "the data sources themselves are kept" exists "$wt/.idea/dataSources.xml"
-
 new_worktree changed-copy
 put "$wt/settings.local" diff
 cleanup || true
@@ -75,6 +64,16 @@ output=(
     .idea/modules/app/app.main.iml
     .idea/libraries/Maven__junit.xml
     .idea/dataSources.local.xml
+    .idea/dataSources.xml
+    .idea/dataSources/schema.xml
+    .idea/workspace.xml
+    .idea/shelf/Changes/shelved.patch
+    .idea/httpRequests/a.http
+    .idea/runConfigurations/app.xml
+    .idea/libraries/own.xml
+    ".idea/with space/$newline"
+    tools/.idea/modules.xml
+    tools/.idea/libraries/Maven__junit.xml
     tools/__pycache__/a.pyc
 )
 data=(
@@ -101,18 +100,14 @@ data=(
     holds-tracked/dist/a
     tools/thesis.project
     logs/dist/a
-    .idea/workspace.xml
-    .idea/shelf/Changes/shelved.patch
-    .idea/shelf/Changes/module.iml
-    .idea/httpRequests/a.http
-    .idea/runConfigurations/app.xml
-    .idea/dataSources.xml
-    .idea/dataSources/schema.xml
-    .idea/shelf/dataSources.local.xml
+    tools/.idea/workspace.xml
+    tools/.idea/shelf/Changes/shelved.patch
+    tools/.idea/shelf/Changes/module.iml
+    tools/.idea/runConfigurations/app.xml
     tools/.idea/dataSources.local.xml
+    tools/.idea/libraries/own.xml
     site/.idea/dataSources.local.xml
     tools/dataSources.local.xml
-    .idea/libraries/own.xml
     .settings/org.eclipse.jdt.core.prefs
 )
 for file in "${output[@]}" "${data[@]}"; do put "$wt/$file"; done
@@ -134,6 +129,7 @@ check "a worktree with build output and data is cleaned up" cleanup
 check "... and is no worktree any more" missing "$wt/.git"
 for file in "${output[@]}"; do check "$(printf 'goes: %q' "$file")" missing "$wt/$file"; done
 for file in "${data[@]}" untracked-js/package.json; do check "$(printf 'stays: %q' "$file")" exists "$wt/$file"; done
+check "goes with a line of its own: .idea/" grep -q "^\.idea/ is deleted with the worktree" "$FIXTURES/log"
 check "stays: a symlink named node_modules" test -L "$wt/holds-tracked/node_modules"
 check "stays: a symlink named build" test -L "$wt/build"
 check "stays: what that symlink points to" exists "$FIXTURES/outside/file"
@@ -354,6 +350,265 @@ put "$wt/with-idea/.idea/dataSources.local.xml"
 age "$wt"
 cleanup || true
 check "the local data source state of a submodule is kept" exists "$wt/with-idea/.idea/dataSources.local.xml"
+
+# The .idea/ of the worktree goes, the one of the main checkout is never touched, also when the
+# worktree's holds other content, hard links and symlinks into it
+# Usage: fingerprint <directory>
+fingerprint() { (cd "$1" && find . -printf '%p %y %m %i %s %T@ %l\n' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort) | sha256sum; }
+main="$FIXTURES/ide"
+git init -q "$main"
+put "$main/.gitignore" $'.idea/\nnode_modules/\ndata/'
+put "$main/package.json" '{}'
+git -C "$main" add . && git -C "$main" commit -qm initial
+for file in workspace.xml misc.xml dataSources.local.xml shelf/a.patch runConfigurations/main.xml node_modules/x build/x; do put "$main/.idea/$file" "of main"; done
+age "$main"
+new_worktree differing-idea
+git -C "$main" branch warmed-up
+put "$wt/.idea/workspace.xml" "of the worktree"
+put "$wt/.idea/shelf/b.patch" "only here"
+ln "$main/.idea/misc.xml" "$wt/.idea/misc.xml"
+ln -s "$main/.idea/dataSources.local.xml" "$wt/.idea/dataSources.local.xml"
+ln -s "$main/.idea/runConfigurations" "$wt/.idea/runConfigurations"
+age "$wt" # changes the date of the hard link, and so of the file of the main checkout
+idea_before=$(fingerprint "$main/.idea")
+cleanup || true
+check "a worktree with only its own .idea/ goes completely" missing "$wt"
+check "... and says so before" grep -q "^\.idea/ is deleted with the worktree" "$FIXTURES/log"
+check "... and the .idea/ of the main checkout is as before" test "$(fingerprint "$main/.idea")" = "$idea_before"
+
+wt=$(cd "$main" && source "$BIN/lib/common.sh" && create_worktree warmed-up "$main" 2> /dev/null)
+put "$wt/.idea/workspace.xml" "opened here"
+put "$wt/data/notes.md"
+age "$wt"
+cleanup || true
+check "a worktree made by git wt goes with its .idea/" missing "$wt/.idea"
+check "... its other files stay in place" exists "$wt/data/notes.md"
+wt=$(cd "$main" && source "$BIN/lib/common.sh" && create_worktree warmed-up "$main" 2> /dev/null) || { git -C "$main" branch warmed-up; wt=$(cd "$main" && source "$BIN/lib/common.sh" && create_worktree warmed-up "$main" 2> /dev/null); }
+check "... and git wt brings back both" test -e "$wt/data/notes.md" -a -e "$wt/.idea/misc.xml"
+check "the .idea/ of the main checkout is still as before" test "$(fingerprint "$main/.idea")" = "$idea_before"
+
+new_worktree linked-idea
+put "$FIXTURES/shared-idea/workspace.xml" "shared"
+ln -s "$FIXTURES/shared-idea" "$wt/.idea"
+age "$wt"
+cleanup || true
+check "a symlink named .idea is kept" test -L "$wt/.idea"
+check "... and its target is not touched" exists "$FIXTURES/shared-idea/workspace.xml"
+
+for kind in clone bare; do
+    new_worktree "idea-holds-$kind"
+    put "$wt/.idea/shelf/b.patch"
+    if [[ "$kind" == bare ]]; then git init -q --bare "$wt/.idea/repo"; else git init -q "$wt/.idea/repo"; fi
+    age "$wt"
+    cleanup || true
+    check "a worktree with a $kind repository in .idea/ stays" exists "$wt/.git"
+    check "... with all of .idea/" exists "$wt/.idea/shelf/b.patch"
+done
+
+new_worktree idea-kept
+put "$wt/.idea/shelf/b.patch"
+echo changed > "$wt/package.json"
+age "$wt"
+kept_before=$(fingerprint "$wt/.idea")
+cleanup || true
+check "a worktree that stays keeps its whole .idea/" test "$(fingerprint "$wt/.idea")" = "$kept_before"
+
+new_worktree idea-mount
+put "$wt/.idea/a"
+( source "$BIN/lib/common.sh"; mounts_at_or_below() { echo "$1/mounted"; }; ! worktree_idea_is_expendable "$wt" ) && status=0 || status=$?
+check "an .idea/ with a mount in it does not go" test "$status" -eq 0
+
+new_worktree idea-objects-link
+git init -q --bare "$wt/.idea/repo"
+mv "$wt/.idea/repo/objects" "$FIXTURES/objects-elsewhere"
+ln -s "$FIXTURES/objects-elsewhere" "$wt/.idea/repo/objects"
+age "$wt"
+cleanup || true
+check "a bare repository in .idea/ with linked objects/ keeps the worktree" test "$(git -C "$wt/.idea/repo" rev-parse --is-bare-repository)" = true
+
+# Another checkout whose .idea/ leads into the worktree needs it, so the worktree stays
+# Usage: idea_linked_from <name> <checkout> <link below .idea/ or ""> <target, @ for the worktree's .idea/>
+idea_linked_from() {
+    local link="$2/.idea${3:+/$3}"
+    new_worktree "$1"
+    for file in a.patch modules.xml sub/b.xml; do put "$wt/.idea/$file" "only here"; done
+    [[ ! -e "$2/.idea" ]] || mv "$2/.idea" "$2/idea-before"
+    [[ -z "$3" ]] || mkdir -p "$(dirname "$link")"
+    ln -s "${4/@/"$wt/.idea"}" "$link"
+    age "$wt"
+    cleanup --force || true
+}
+stays_for() { [[ -e "$wt/.git" ]] && grep -qF "$1" "$FIXTURES/log"; }
+idea_unlink() { rm -r "$1/.idea"; [[ ! -e "$1/idea-before" ]] || mv "$1/idea-before" "$1/.idea"; }
+new_worktree other-checkout
+other="$wt"
+for from in "$main" "$other"; do
+    name=$(basename "$from")
+    idea_linked_from "whole-$name" "$from" "" @
+    check "the .idea/ of $name as a link into the worktree keeps its content" test "$(cat "$from/.idea/a.patch" "$from/.idea/modules.xml" "$from/.idea/sub/b.xml" 2> /dev/null | grep -c 'only here')" = 3
+    check "... and the message names the link" stays_for "the .idea/ of $from leads into it through $from/.idea"
+    idea_unlink "$from"
+    idea_linked_from "dir-$name" "$from" sub @/sub
+    check "... a directory below it" test -e "$from/.idea/sub/b.xml"
+    idea_unlink "$from"
+    idea_linked_from "file-$name" "$from" x/modules.xml @/modules.xml
+    check "... whose link the message names too" stays_for "through $from/.idea/x/modules.xml"
+    check "... a single file, which the IDE could write again" test -e "$from/.idea/x/modules.xml"
+    idea_unlink "$from"
+    ln -s "$FIXTURES/chain-$name/.idea/hop" "$FIXTURES/hop-$name"
+    new_worktree "chain-$name"
+    put "$wt/.idea/a.patch"
+    put "$FIXTURES/far-$name/x"
+    ln -s "$FIXTURES/far-$name" "$wt/.idea/hop"
+    mv "$from/.idea" "$from/idea-before" 2> /dev/null || true
+    mkdir "$from/.idea" && ln -s "$FIXTURES/hop-$name" "$from/.idea/far"
+    age "$wt"
+    cleanup || true
+    check "... a chain that only passes through the worktree" test -e "$from/.idea/far/x"
+    idea_unlink "$from"
+    # The same content in the main checkout is no reason to take it away from this one
+    new_worktree "same-$name"
+    for file in vcs.xml sub/c.xml; do put "$main/.idea/$file" same; put "$wt/.idea/$file" same; done
+    [[ "$from" == "$main" ]] || mkdir "$from/.idea"
+    ln -s "$wt/.idea/vcs.xml" "$from/.idea/own.xml"
+    ln -s "$wt/.idea/sub" "$from/.idea/own-sub"
+    age "$wt"
+    cleanup || true
+    check "... files that are the same in the main checkout" test -e "$from/.idea/own.xml" -a -e "$from/.idea/own-sub/c.xml"
+    rm "$from/.idea/own.xml" "$from/.idea/own-sub"
+    [[ "$from" == "$main" ]] || rmdir "$from/.idea"
+    idea_linked_from "tracked-$name" "$from" package.json @/../package.json
+    check "... a tracked file outside .idea/" test -e "$from/.idea/package.json" -a -e "$wt/.git"
+    idea_unlink "$from"
+done
+idea_linked_from loop "$main" loop "$main/.idea/loop"
+check "a link of the main checkout that cannot be followed keeps the worktree" stays_for "cannot tell"
+idea_unlink "$main"
+idea_linked_from elsewhere "$main" shared "$FIXTURES/shared-idea"
+check "a link of the main checkout to some other place does not" missing "$wt"
+idea_unlink "$main"
+
+git -C "$main" config core.bare true
+idea_linked_from bare-with-checkout "$main" "" @
+check "a main checkout called bare is looked at too" stays_for "the .idea/ of $main leads into it"
+idea_unlink "$main"
+git -C "$main" config core.bare false
+
+odd="$FIXTURES/odd"$'\n'
+git -C "$main" worktree add -q "$odd" -b odd
+idea_linked_from into-odd "$odd" sub @/sub
+check "a worktree whose path ends with a newline is looked at too" stays_for "the .idea/ of $FIXTURES/odd"
+git -C "$main" worktree remove --force "$odd"
+
+for state in missing locked; do
+    git -C "$main" worktree add -q "$FIXTURES/$state" -b "$state"
+    [[ "$state" == missing ]] || git -C "$main" worktree lock "$FIXTURES/$state"
+    mv "$FIXTURES/$state" "$FIXTURES/away"
+    idea_linked_from "beside-$state" "$FIXTURES/away" "" @
+    check "a registered worktree that is away ($state) keeps the others" stays_for "the registered checkout $FIXTURES/$state is missing"
+    check "... and is not forgotten" grep -qxF "worktree $FIXTURES/$state" <(git -C "$main" worktree list --porcelain)
+    picked=$(($(git -C "$main" worktree list --porcelain | grep '^worktree ' | grep -nxF "worktree $wt" | cut -d: -f1) - 1)) || true
+    (cd "$main" && printf '%s\ny\ny\n' "$picked" | git-worktree-cleanup -i) > "$FIXTURES/log" 2>&1 || true
+    check "... nor when the worktree is picked from the list" stays_for "the registered checkout $FIXTURES/$state is missing"
+    rm "$FIXTURES/away/.idea"
+    mv "$FIXTURES/away" "$FIXTURES/$state"
+    git -C "$main" worktree unlock "$FIXTURES/$state" 2> /dev/null || true
+    cleanup || true
+    check "... until it is back" missing "$wt"
+done
+
+# What git wt makes: every worktree links the directories of the main checkout's .idea/
+ordinary="$FIXTURES/ordinary"
+git init -q "$ordinary"
+put "$ordinary/.gitignore" $'.idea/\n.worktrees/'
+git -C "$ordinary" add . && git -C "$ordinary" commit -qm initial
+put "$ordinary/.idea/runConfigurations/a.xml"
+put "$ordinary/.idea/misc.xml"
+for name in one two three; do
+    git -C "$ordinary" branch "$name"
+    (cd "$ordinary" && source "$BIN/lib/common.sh" && create_worktree "$name" "$ordinary") > /dev/null 2>&1
+done
+for name in one two three; do
+    wt="$ordinary/.worktrees/$name"
+    put "$wt/.idea/workspace.xml" "$name"
+    age "$wt"
+    cleanup || true
+    check "with several git wt worktrees $name still goes" missing "$wt"
+done
+check "... and the main checkout keeps its .idea/" exists "$ordinary/.idea/runConfigurations/a.xml"
+
+# Answer a question only once something happened that could happen while it waits
+# Usage: while_waiting <directory> <text of the question> <answers> <command...>
+while_waiting() {
+    local directory="$1" question="$2" answers="$3"
+    shift 3
+    : > "$FIXTURES/log"
+    (cd "$directory" && {
+        for _ in {1..200}; do ! grep -qF "$question" "$FIXTURES/log" || break; sleep 0.1; done
+        "$@"
+        printf '%b' "$answers"
+    } | git-worktree-cleanup) > "$FIXTURES/log" 2>&1 || true
+}
+new_worktree link-while-asked
+put "$wt/.idea/a.patch"
+age "$wt"
+mv "$main/.idea" "$main/idea-before"
+while_waiting "$wt" "Remove this worktree?" 'y\ny\ny\n' ln -s "$wt/.idea" "$main/.idea"
+check "a link that appears while the question waits keeps the worktree" stays_for "the .idea/ of $main leads into it"
+idea_unlink "$main"
+
+orphan="$main/.worktrees/orphan"
+orphan_other="$main/.worktrees/orphan-other"
+put "$orphan/.idea/a.patch"
+put "$orphan_other/a"
+mv "$main/.idea" "$main/idea-before"
+ln -s "$orphan/.idea" "$main/.idea"
+(cd "$main" && printf 'y\n' | git-worktree-cleanup) > "$FIXTURES/log" 2>&1 || true
+check "an orphaned directory the main checkout links into stays" exists "$orphan/.idea/a.patch"
+check "... and the reason is printed" grep -qF "$orphan: the .idea/ of $main leads into it" "$FIXTURES/log"
+check "... the other orphaned directory goes" missing "$orphan_other"
+idea_unlink "$main"
+mv "$main/.idea" "$main/idea-before"
+while_waiting "$main" "Remove all orphaned directories?" 'y\n' ln -s "$orphan/.idea" "$main/.idea"
+check "... also when the link appears while the question waits" exists "$orphan/.idea/a.patch"
+idea_unlink "$main"
+(cd "$main" && printf 'y\n' | git-worktree-cleanup) > "$FIXTURES/log" 2>&1 || true
+check "... and without the link it goes" missing "$orphan"
+
+# Checkouts that are no linked worktree, though git worktree list does not name them as the main one
+main_before="$main"
+separate="$FIXTURES/separate"
+git init -q --separate-git-dir "$FIXTURES/separate-git" "$separate"
+put "$separate/readme" && git -C "$separate" add . && git -C "$separate" commit -qm initial
+git init -q "$FIXTURES/with-submodule"
+git -C "$FIXTURES/with-submodule" submodule --quiet add "$FIXTURES/library" library
+for wt in "$separate" "$FIXTURES/with-submodule/library"; do
+    put "$wt/.idea/shelf/a.patch"
+    age "$wt"
+    cleanup --force && status=0 || status=$?
+    check "$(basename "$wt"): not taken for a linked worktree" grep -q "is not a linked worktree" "$FIXTURES/log"
+    check "... nothing else is announced" test "$status $(wc -l < "$FIXTURES/log")" = "1 1"
+done
+git -C "$separate" worktree add -q "$FIXTURES/of-separate" -b of-separate
+wt="$FIXTURES/of-separate"
+put "$wt/.idea/a.patch"
+age "$wt"
+cleanup || true
+check "with a main checkout that cannot be found a worktree stays" stays_for "does not know where the main checkout"
+main="$main_before"
+
+git -C "$main" add -f .idea/misc.xml && git -C "$main" commit -qm "track a part of .idea"
+new_worktree idea-tracked
+echo changed > "$wt/.idea/misc.xml"
+put "$wt/.idea/workspace.xml" "of the worktree"
+age "$wt"
+cleanup || true
+check "a changed tracked file in .idea/ keeps the worktree" exists "$wt/.git"
+check "... with the ignored files beside it" exists "$wt/.idea/workspace.xml"
+git -C "$wt" checkout -q .idea/misc.xml
+age "$wt"
+cleanup || true
+check "without the change it goes" missing "$wt"
 
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"

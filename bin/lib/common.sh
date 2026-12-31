@@ -932,7 +932,8 @@ declare -grA BUILD_DIR_FILES=(
     [target]="pom.xml Cargo.toml build.sbt"
 )
 
-# Directories with IDE settings. They hold work too (shelved changes, HTTP requests, run
+# Directories with IDE settings (worktree_idea_is_expendable decides about the one at the root of a
+# worktree that is being removed). They hold work too (shelved changes, HTTP requests, run
 # configurations, breakpoints in workspace.xml, data sources), so only the files listed here
 # go: what the IDE writes again from the build files when it opens the project. * stands for
 # anything but "/", ** for that too. Everything else in them is data.
@@ -942,12 +943,6 @@ readonly IDE_REGENERATED_FILES=(
     '.idea/*.iml' '.idea/modules/**.iml' '.idea/libraries/Gradle__*.xml' '.idea/libraries/Maven__*.xml'
     .settings/org.eclipse.buildship.core.prefs .settings/org.eclipse.m2e.core.prefs
 )
-# Local state at the root of a worktree that is accepted as lost with it, although nothing makes
-# it again. dataSources.local.xml holds the connection state of the IDE's data sources: user
-# name, chosen schemas, SSH and authentication settings. This is a decision about removing a
-# merged worktree, not build output: is_build_output does not know these files, so they count as
-# data in submodules, in nested .idea/ directories and for git wt-clean-builds.
-readonly ACCEPTED_LOSS_FILES=(.idea/dataSources.local.xml)
 readonly REGENERABLE_FILE_NAMES=(.project .classpath .factorypath .flattened-pom.xml)
 readonly REGENERABLE_FILE_SUFFIXES=(.class .iml .tsbuildinfo)
 
@@ -1186,26 +1181,122 @@ _build_output_dir_kind() {
     fi
 }
 
-# True when a path is one of ACCEPTED_LOSS_FILES, a regular file at exactly that place
-# Usage: _is_accepted_loss <worktree_path> <rel>
-_is_accepted_loss() {
-    local file
-    [[ -f "$1/$2" && ! -L "$1/$2" ]] || return 1
-    for file in "${ACCEPTED_LOSS_FILES[@]}"; do
-        [[ "$2" != "$file" ]] || return 0
+# True when the .idea/ at the root of a worktree goes with the worktree, whatever git ignores or
+# does not track in it. git wt copies .idea/ from the main checkout (warmup_worktree), so the
+# settings live there, and what was made only in the worktree, shelved changes and run
+# configurations included, is accepted as lost. This is a decision about removing a worktree, not
+# build output: is_build_output does not know it, so git wt-clean-builds, submodules and nested
+# .idea/ directories are not affected, and a worktree that stays keeps all of it.
+# Not when .idea is a symlink, when a git repository lies in it (or anything named objects, which
+# a bare one has), when something is mounted in it, or when it cannot be searched completely.
+# Usage: worktree_idea_is_expendable <worktree_path>
+worktree_idea_is_expendable() {
+    local dir="$1/.idea" found mounts
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    found=$(find -P "$dir" \( -name .git -o -name objects \) -print -quit) && [[ -z "$found" ]] || return 1
+    mounts=$(mounts_at_or_below "$dir") && [[ -z "$mounts" ]]
+}
+
+# Follow a path one component and one symlink at a time. Returns 1 when it enters a directory at
+# any hop, 2 when that cannot be told, and 0 otherwise, with the path it ends at in REPLY.
+# Usage: _follow_path <absolute path> <resolved directory>
+_follow_path() {
+    local rest="${1#/}" current="" part link hops=0
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        case "$part" in
+            "" | .) continue ;;
+            ..) current="${current%/*}"; continue ;;
+        esac
+        # Without search permission a symlink looks like a missing file
+        [[ ! -d "${current:-/}" || -x "${current:-/}" ]] || return 2
+        current="${current}/${part}"
+        [[ "${current}/" != "${2}/"* ]] || return 1
+        if [[ -L "$current" ]]; then
+            hops=$((hops + 1))
+            [[ "$hops" -le 40 ]] && link=$(readlink -n -- "$current" && echo x) || return 2
+            link="${link%x}"
+            if [[ "$link" == /* ]]; then current=""; else current="${current%/*}"; fi
+            rest="${link}${rest:+/${rest}}"
+        fi
     done
-    return 1
+    REPLY="${current:-/}"
+}
+
+# True when no other checkout of the repository needs a worktree for its .idea/: the .idea of the
+# main checkout and of every other registered worktree neither is nor holds a symlink that enters
+# the worktree at any hop, also in the directories such symlinks lead to. Removing the worktree
+# would take the settings of that checkout away. Otherwise, and whenever that cannot be told,
+# IDEA_LINK_REFUSAL says why; it then starts with "cannot tell" or "the .idea/ of".
+# Usage: other_ideas_stay_out <worktree_path> <main_repo_root>
+IDEA_LINK_REFUSAL=""
+# shellcheck disable=SC2034 # read by the scripts that source this
+other_ideas_stay_out() {
+    local main_root="$2" unknown="cannot tell whether the .idea/ of another checkout leads into it"
+    local worktree work_tree checkout list_file link start seen status
+    local -a checkouts=() queue=() visited=() links=()
+    IDEA_LINK_REFUSAL="${unknown}: git cannot list the checkouts"
+    make_temp_file list_file || return 1
+    _resolve_path "$1" || return 1
+    worktree="$REPLY"
+    _read_linked_worktrees "$main_root" || return 1
+
+    # The main checkout is where git lists it, or where core.worktree says. Of one whose git dir
+    # lies elsewhere git lists only that git dir, which looks like a bare repository.
+    checkouts=("$main_root" "${_LINKED_WORKTREES[@]}")
+    if work_tree=$(git -C "$main_root" config --get core.worktree); then
+        [[ "$work_tree" == /* ]] || work_tree="$(git -C "$main_root" rev-parse --absolute-git-dir)/${work_tree}"
+        checkouts+=("$work_tree")
+    elif [[ ! -e "${main_root}/.git" && "$(git -C "$main_root" config --type=bool --get core.bare)" != true ]]; then
+        IDEA_LINK_REFUSAL="${unknown}: git does not know where the main checkout of ${main_root} is"
+        return 1
+    fi
+
+    for checkout in "${checkouts[@]}"; do
+        [[ "$checkout" != "$worktree" ]] || continue
+        if [[ ! -d "$checkout" || ! -x "$checkout" ]]; then
+            IDEA_LINK_REFUSAL="${unknown}: the registered checkout ${checkout} is missing or cannot be read; repair it, or run git worktree prune if it is gone for good (git worktree unlock first if it is locked)"
+            return 1
+        fi
+        queue=()
+        [[ ! -e "${checkout}/.idea" && ! -L "${checkout}/.idea" ]] || queue=("${checkout}/.idea")
+        while [[ ${#queue[@]} -gt 0 ]]; do
+            link="${queue[0]}"
+            queue=("${queue[@]:1}")
+            status=0
+            _follow_path "$link" "$worktree" || status=$?
+            start="$REPLY"
+            if [[ "$status" -eq 1 ]]; then
+                IDEA_LINK_REFUSAL="the .idea/ of ${checkout} leads into it through ${link}"
+                return 1
+            fi
+            IDEA_LINK_REFUSAL="${unknown}: cannot follow ${link} of ${checkout}"
+            # A directory around the worktree leads into it as well, but it is too much to search
+            [[ "$status" -eq 0 && "${worktree}/" != "${start%/}/"* ]] || return 1
+            [[ -d "$start" ]] || continue
+            for seen in "${visited[@]}"; do
+                [[ "${start}/" != "${seen}/"* ]] || continue 2
+            done
+            visited+=("$start")
+            timeout 20 find -P "$start" -type l -print0 > "$list_file" 2>/dev/null && printf '\0' >> "$list_file" \
+                && read_complete_list "$list_file" links && [[ ${#links[@]} -le 5000 ]] || return 1
+            queue+=("${links[@]}")
+        done
+    done
+    IDEA_LINK_REFUSAL=""
 }
 
 # List a worktree's "keeper" files: untracked and ignored files that are neither build output
-# nor files an IDE writes again (see is_build_output), not ACCEPTED_LOSS_FILES, and not an identical copy of the same path in the main
+# nor files an IDE writes again (see is_build_output), not in an .idea/ that goes with the
+# worktree (see worktree_idea_is_expendable), and not an identical copy of the same path in the main
 # repo (warmup_worktree copies those in, so they carry no worktree-specific value) that stays
 # there, i.e. that is not build output there.
 # Ignored directories are listed collapsed by git, so build output is never walked;
 # collapsed directories that are not build output (e.g. .claude/plans/) are expanded.
 # Git may list a collapsed directory and its subdirectory both, hence the dedupe.
 #
-# Everything left out (build output, files the IDE writes again, accepted losses, identical copies) is written
+# Everything left out (build output, files the IDE writes again, .idea/, identical copies) is written
 # to <discarded_file> in the same way when given, so a caller can show what a forced
 # removal would delete.
 #
@@ -1242,10 +1333,11 @@ list_worktree_keeper_files() {
     fi
 
     # Every write is checked: a full disk must not turn into a short list
-    local entry path
+    local entry path idea_goes=false
+    ! worktree_idea_is_expendable "$worktree_path" || idea_goes=true
     : > "$discarded_file" || return 1
     for entry in "${raw[@]}"; do
-        if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || _is_accepted_loss "$worktree_path" "$entry" || is_build_output "$entry"; then
+        if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || [[ "$idea_goes" == true && "$entry" == .idea/* ]] || is_build_output "$entry"; then
             printf '%s\0' "$entry" >> "$discarded_file" || return 1
         elif [[ "$entry" == */ ]]; then
             # The files in it one by one: a directory with IDE settings holds both kinds. The
@@ -1258,7 +1350,7 @@ list_worktree_keeper_files() {
             fi
             for path in "${expanded[@]}"; do
                 path="${path#./}"
-                if _is_accepted_loss "$worktree_path" "$path" || is_build_output "$path"; then
+                if is_build_output "$path"; then
                     printf '%s\0' "$path" >> "$discarded_file" || return 1
                 else
                     candidates+=("$path")
@@ -1292,7 +1384,7 @@ list_worktree_keeper_files() {
 # Usage: _read_linked_worktrees <main_repo_root>
 _LINKED_WORKTREES=()
 _read_linked_worktrees() {
-    local list_file line path first=true
+    local list_file line first=true
     local -a lines=()
     _LINKED_WORKTREES=()
     make_temp_file list_file || return 1
@@ -1305,8 +1397,8 @@ _read_linked_worktrees() {
             first=false
             continue
         fi
-        path=$(realpath -m -- "${line#worktree }") || return 1
-        _LINKED_WORKTREES+=("$path")
+        _resolve_path "${line#worktree }" || return 1
+        _LINKED_WORKTREES+=("$REPLY")
     done
     [[ "$first" == false ]]
 }
@@ -1393,7 +1485,7 @@ _is_same_as_main_repo() {
 # Print "<count> <newest_mtime_epoch> <discarded_count>" of a worktree's keeper
 # files ("0 0 N" when there is nothing to keep, "? 0 0" when the worktree could not
 # be fully listed). discarded_count counts the unversioned entries removing the
-# worktree would delete: build output, files the IDE writes again, accepted losses, copies identical to the main repo.
+# worktree would delete: build output, files the IDE writes again, .idea/, copies identical to the main repo.
 # Usage: worktree_keeper_summary <worktree_path> [main_repo_root]
 worktree_keeper_summary() {
     local worktree_path="$1"

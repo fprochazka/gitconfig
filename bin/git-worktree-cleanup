@@ -109,6 +109,10 @@ the main branch whose head contains the branch tip, with no MR/PR of the branch
 still open, and not ahead of its still existing upstream remote-tracking branch.
 Otherwise it stops before touching anything, unless --force.
 
+A worktree stays, also with --force, when the .idea/ of another checkout of the
+repository links into it, or when that cannot be told, for example because a
+registered worktree is missing. Repair that one or run git worktree prune.
+
 A worktree with submodules is removed only when every submodule, recursively, is
 clean (no change, no untracked file, only build/IDE ignored files), has nothing
 in progress, no stash, and its HEAD and local branches are on remote-tracking
@@ -122,10 +126,11 @@ deleted without asking.
 
 Each worktree also shows whether it may still be needed:
   - keep: unversioned files worth keeping (untracked or ignored files that are
-    not build output, a file the IDE writes again such as .idea/modules.xml,
-    an identical copy of a main repo file that is not build output there, or
-    .idea/dataSources.local.xml at the root of the worktree: the user names,
-    chosen schemas, SSH and authentication settings in it are lost;
+    not build output, a file the IDE writes again such as .classpath, an
+    identical copy of a main repo file that is not build output there, or
+    in the .idea/ at the root of the worktree. git wt copies that .idea/ from
+    the main checkout, so it goes with the worktree, and shelved changes and
+    run configurations made only in the worktree are lost;
     fifos, sockets and empty directories are never kept). A directory named out,
     dist, build, target or coverage is build output only when git ignores it and
     a tracked build file of a tool that makes it lies beside it, and nothing
@@ -1149,6 +1154,7 @@ require_worktree_unchanged() {
         die "Nothing was removed; run it again"
     fi
 
+    require_unlinked_worktree "$wt" "$main_worktree"
     find_nested_repos "$wt" "${now_discarded[@]}" || die "Nothing was removed"
     verify_worktree_submodules "$wt" || true
     read_unsaved_state "$wt"
@@ -1166,6 +1172,30 @@ worktree_state_text() {
     printf 'unsaved:\n%s\n' "$UNSAVED_STATE"
 }
 
+# Die unless a directory is the root of a linked worktree: its git dir is an entry of its own
+# below worktrees/ of the repository, and that entry names this directory. The main checkout is
+# not recognized by its path alone, because git worktree list names the git dir when it lies
+# elsewhere (--separate-git-dir, core.worktree); a submodule checkout looks the same.
+# Usage: require_linked_worktree <path>
+require_linked_worktree() {
+    local wt="$1" git_dir common_dir back=""
+    git_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-dir) \
+        && common_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir) \
+        || die "Cannot tell whether $wt is a linked worktree; nothing was removed"
+    if [[ -f "${wt}/.git" && "$(dirname -- "$git_dir")" -ef "${common_dir}/worktrees" && -f "${git_dir}/gitdir" ]]; then
+        IFS= read -r back < "${git_dir}/gitdir" || true
+        [[ "$back" == /* ]] || back="${git_dir}/${back}"
+    fi
+    [[ -n "$back" && "$back" -ef "${wt}/.git" ]] \
+        || die "$wt is not a linked worktree (a main checkout or a submodule); nothing was removed"
+}
+
+# Die when the .idea/ of another checkout leads into a worktree, or when that cannot be told
+# Usage: require_unlinked_worktree <worktree_path> <main_worktree>
+require_unlinked_worktree() {
+    other_ideas_stay_out "$1" "$2" || die "$1 was not removed: ${IDEA_LINK_REFUSAL}"
+}
+
 # Remove a worktree and optionally its branch. When the worktree has keeper
 # files, offers to keep them in place (see remove_worktree_keeping_files).
 # Usage: remove_worktree <path> <branch>
@@ -1180,11 +1210,12 @@ remove_worktree() {
     # from there; every git call below, branch handling included, runs from the main repo
     cd "$main_worktree" || die "Failed to cd into $main_worktree"
 
+    # A registered worktree whose directory is gone (prunable) has nothing to remove or check
+    [[ -d "$selected_path" ]] || die "$selected_path does not exist; git worktree prune drops it"
+    require_linked_worktree "$selected_path"
+
     print_yellow "Removing worktree: $selected_path"
     show_branch_mr_status "$selected_branch"
-
-    # A registered worktree whose directory is gone (prunable) has nothing to remove or check
-    [[ -d "$selected_path" ]] || die "$selected_path does not exist; run without --dry-run so git worktree prune drops it"
 
     # git worktree remove, forced or not, deletes ignored files and does not stop at mount points
     require_no_mounts "$selected_path" "remove $selected_path"
@@ -1228,13 +1259,26 @@ remove_worktree() {
     fi
     rm -f -- "$keepers_file" "$discarded_file"
 
-    local shown
-    if [[ ${#discarded[@]} -gt 0 ]]; then
-        echo "${#discarded[@]} unversioned entries are deleted with the worktree (build output, files the IDE writes again, local data source state of the IDE, copies identical to the main repo):"
-        for shown in "${discarded[@]:0:10}"; do
+    # .idea/ gets a line of its own, because it is the only thing here that can hold work
+    local shown idea_expendable=false idea_goes=false
+    local -a others=()
+    ! worktree_idea_is_expendable "$selected_path" || idea_expendable=true
+    for shown in "${discarded[@]}"; do
+        if [[ "$idea_expendable" == true && "$shown" == .idea/* ]]; then
+            idea_goes=true
+        else
+            others+=("$shown")
+        fi
+    done
+    if [[ "$idea_goes" == true ]]; then
+        echo ".idea/ is deleted with the worktree: what git does not track in it is lost, shelved changes and run configurations made only here included. The .idea/ of the main checkout stays as it is."
+    fi
+    if [[ ${#others[@]} -gt 0 ]]; then
+        echo "${#others[@]} unversioned entries are deleted with the worktree (build output, files the IDE writes again, copies identical to the main repo):"
+        for shown in "${others[@]:0:10}"; do
             echo "  $shown"
         done
-        [[ ${#discarded[@]} -le 10 ]] || echo "  … and $(( ${#discarded[@]} - 10 )) more"
+        [[ ${#others[@]} -le 10 ]] || echo "  … and $(( ${#others[@]} - 10 )) more"
     fi
 
     # A nested repository (a clone under build/, node_modules/, out/ ...) is never
@@ -1580,6 +1624,16 @@ cleanup_orphaned_dirs() {
         done
     fi
 
+    # The .idea/ of a checkout can need a leftover directory as much as a worktree
+    local -a offered=()
+    for dir in "${orphaned[@]}"; do
+        if other_ideas_stay_out "$dir" "$main_worktree"; then
+            offered+=("$dir")
+        else
+            warn "Orphaned directory left alone: ${dir}: ${IDEA_LINK_REFUSAL}"
+        fi
+    done
+    orphaned=("${offered[@]}")
     [[ ${#orphaned[@]} -gt 0 ]] || return 0
 
     print_yellow "Found ${#orphaned[@]} orphaned worktree directories (not tracked by git):"
@@ -1601,6 +1655,10 @@ cleanup_orphaned_dirs() {
         echo "Skipped ${#orphaned[@]} orphaned directories."
     else
         for dir in "${orphaned[@]}"; do
+            if ! other_ideas_stay_out "$dir" "$main_worktree"; then
+                warn "Orphaned directory left alone: ${dir}: ${IDEA_LINK_REFUSAL}"
+                continue
+            fi
             safe_rm_rf "$dir" "$(dirname "$dir")" "$main_worktree" "${worktrees_dirs[@]}"
             if [[ "$DRY_RUN" == false ]]; then
                 remove_claude_project_entry "$dir"
@@ -1665,6 +1723,7 @@ main() {
     local current_mode=false
     if [[ "$current_worktree" != "$main_worktree" ]] && [[ "$force_interactive" == false ]] && [[ "$list_only" == false ]]; then
         current_mode=true
+        require_linked_worktree "$current_worktree"
     fi
 
     # Run from inside an already archived worktree dir (no .git, so git resolved the
@@ -1718,13 +1777,16 @@ main() {
         show_branch_mr_status "$current_branch"
         require_merged_or_force "$current_branch"
         check_recent_session_activity "$current_worktree"
+        # Before the prune below, which forgets a checkout that is only away
+        require_unlinked_worktree "$current_worktree" "$main_worktree"
         echo ""
     fi
 
     # --list is strictly read-only: no pruning, no orphan cleanup, no prompts
     if [[ "$list_only" == false ]]; then
-        # Prune stale worktree references (e.g. manually deleted directories)
-        if [[ "$DRY_RUN" == true ]]; then
+        # Prune stale worktree references (e.g. manually deleted directories), but only name them
+        # before a selection: the check for links needs to know them
+        if [[ "$DRY_RUN" == true || "$current_mode" == false ]]; then
             git worktree prune --dry-run --verbose
         else
             git worktree prune
@@ -1876,6 +1938,7 @@ main() {
     # Any failure stops the run (set -e), leaving the remaining worktrees untouched
     for index in "${selected_indexes[@]}"; do
         echo ""
+        require_unlinked_worktree "${worktree_paths[$index]}" "$main_worktree"
         remove_worktree "${worktree_paths[$index]}" "${worktree_branches[$index]:-detached}"
     done
 }
