@@ -35,6 +35,17 @@ put "$main/settings.local" same
 check "a worktree with only build output and copies goes" cleanup
 check "... completely" missing "$wt"
 
+new_worktree local-data-sources
+put "$wt/.idea/dataSources.local.xml"
+cleanup || true
+check "a worktree with only the local data source state goes completely" missing "$wt"
+
+new_worktree data-sources
+put "$wt/.idea/dataSources.xml"
+put "$wt/.idea/dataSources.local.xml"
+cleanup || true
+check "the data sources themselves are kept" exists "$wt/.idea/dataSources.xml"
+
 new_worktree changed-copy
 put "$wt/settings.local" diff
 cleanup || true
@@ -63,6 +74,7 @@ output=(
     .idea/rule.iml
     .idea/modules/app/app.main.iml
     .idea/libraries/Maven__junit.xml
+    .idea/dataSources.local.xml
     tools/__pycache__/a.pyc
 )
 data=(
@@ -94,7 +106,12 @@ data=(
     .idea/shelf/Changes/module.iml
     .idea/httpRequests/a.http
     .idea/runConfigurations/app.xml
-    .idea/dataSources.local.xml
+    .idea/dataSources.xml
+    .idea/dataSources/schema.xml
+    .idea/shelf/dataSources.local.xml
+    tools/.idea/dataSources.local.xml
+    site/.idea/dataSources.local.xml
+    tools/dataSources.local.xml
     .idea/libraries/own.xml
     .settings/org.eclipse.jdt.core.prefs
 )
@@ -324,6 +341,19 @@ for target in "$linked_wt/dist" "$FIXTURES/outside-copy" "$main/dist"; do
     check "a copy the main checkout only links to, in $(basename "$(dirname "$target")")/$(basename "$target"), does not count" exists "$wt/data/thesis"
 done
 mv "$main/data-before" "$main/data"
+
+# A submodule that tracks a part of .idea/, so that git lists the ignored files in it one by one
+git init -q "$FIXTURES/with-idea"
+put "$FIXTURES/with-idea/.idea/dataSources.xml"
+put "$FIXTURES/with-idea/.idea/.gitignore" /dataSources.local.xml
+git -C "$FIXTURES/with-idea" add . && git -C "$FIXTURES/with-idea" commit -qm initial
+new_worktree submodule-idea
+git -C "$wt" submodule --quiet add "$FIXTURES/with-idea" with-idea
+git -C "$wt" commit -qm submodule && git -C "$main" merge -q submodule-idea
+put "$wt/with-idea/.idea/dataSources.local.xml"
+age "$wt"
+cleanup || true
+check "the local data source state of a submodule is kept" exists "$wt/with-idea/.idea/dataSources.local.xml"
 
 # A directory whose name git reads as "from the top of the repository" when it is given a path
 main="$FIXTURES/magic"

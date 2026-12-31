@@ -122,8 +122,10 @@ deleted without asking.
 
 Each worktree also shows whether it may still be needed:
   - keep: unversioned files worth keeping (untracked or ignored files that are
-    not build output, a file the IDE writes again such as .idea/modules.xml, or
-    an identical copy of a main repo file that is not build output there;
+    not build output, a file the IDE writes again such as .idea/modules.xml,
+    an identical copy of a main repo file that is not build output there, or
+    .idea/dataSources.local.xml at the root of the worktree: the user names,
+    chosen schemas, SSH and authentication settings in it are lost;
     fifos, sockets and empty directories are never kept). A directory named out,
     dist, build, target or coverage is build output only when git ignores it and
     a tracked build file of a tool that makes it lies beside it, and nothing
@@ -1228,7 +1230,7 @@ remove_worktree() {
 
     local shown
     if [[ ${#discarded[@]} -gt 0 ]]; then
-        echo "${#discarded[@]} unversioned entries are deleted with the worktree (build output, files the IDE writes again, copies identical to the main repo):"
+        echo "${#discarded[@]} unversioned entries are deleted with the worktree (build output, files the IDE writes again, local data source state of the IDE, copies identical to the main repo):"
         for shown in "${discarded[@]:0:10}"; do
             echo "  $shown"
         done

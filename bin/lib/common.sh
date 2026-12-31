@@ -942,6 +942,12 @@ readonly IDE_REGENERATED_FILES=(
     '.idea/*.iml' '.idea/modules/**.iml' '.idea/libraries/Gradle__*.xml' '.idea/libraries/Maven__*.xml'
     .settings/org.eclipse.buildship.core.prefs .settings/org.eclipse.m2e.core.prefs
 )
+# Local state at the root of a worktree that is accepted as lost with it, although nothing makes
+# it again. dataSources.local.xml holds the connection state of the IDE's data sources: user
+# name, chosen schemas, SSH and authentication settings. This is a decision about removing a
+# merged worktree, not build output: is_build_output does not know these files, so they count as
+# data in submodules, in nested .idea/ directories and for git wt-clean-builds.
+readonly ACCEPTED_LOSS_FILES=(.idea/dataSources.local.xml)
 readonly REGENERABLE_FILE_NAMES=(.project .classpath .factorypath .flattened-pom.xml)
 readonly REGENERABLE_FILE_SUFFIXES=(.class .iml .tsbuildinfo)
 
@@ -1180,15 +1186,26 @@ _build_output_dir_kind() {
     fi
 }
 
+# True when a path is one of ACCEPTED_LOSS_FILES, a regular file at exactly that place
+# Usage: _is_accepted_loss <worktree_path> <rel>
+_is_accepted_loss() {
+    local file
+    [[ -f "$1/$2" && ! -L "$1/$2" ]] || return 1
+    for file in "${ACCEPTED_LOSS_FILES[@]}"; do
+        [[ "$2" != "$file" ]] || return 0
+    done
+    return 1
+}
+
 # List a worktree's "keeper" files: untracked and ignored files that are neither build output
-# nor files an IDE writes again (see is_build_output), and not an identical copy of the same path in the main
+# nor files an IDE writes again (see is_build_output), not ACCEPTED_LOSS_FILES, and not an identical copy of the same path in the main
 # repo (warmup_worktree copies those in, so they carry no worktree-specific value) that stays
 # there, i.e. that is not build output there.
 # Ignored directories are listed collapsed by git, so build output is never walked;
 # collapsed directories that are not build output (e.g. .claude/plans/) are expanded.
 # Git may list a collapsed directory and its subdirectory both, hence the dedupe.
 #
-# Everything left out (build output, files the IDE writes again, identical copies) is written
+# Everything left out (build output, files the IDE writes again, accepted losses, identical copies) is written
 # to <discarded_file> in the same way when given, so a caller can show what a forced
 # removal would delete.
 #
@@ -1228,7 +1245,7 @@ list_worktree_keeper_files() {
     local entry path
     : > "$discarded_file" || return 1
     for entry in "${raw[@]}"; do
-        if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || is_build_output "$entry"; then
+        if [[ "$entry" == "$WORKTREE_ARCHIVED_MARKER" ]] || _is_accepted_loss "$worktree_path" "$entry" || is_build_output "$entry"; then
             printf '%s\0' "$entry" >> "$discarded_file" || return 1
         elif [[ "$entry" == */ ]]; then
             # The files in it one by one: a directory with IDE settings holds both kinds. The
@@ -1241,7 +1258,7 @@ list_worktree_keeper_files() {
             fi
             for path in "${expanded[@]}"; do
                 path="${path#./}"
-                if is_build_output "$path"; then
+                if _is_accepted_loss "$worktree_path" "$path" || is_build_output "$path"; then
                     printf '%s\0' "$path" >> "$discarded_file" || return 1
                 else
                     candidates+=("$path")
@@ -1376,7 +1393,7 @@ _is_same_as_main_repo() {
 # Print "<count> <newest_mtime_epoch> <discarded_count>" of a worktree's keeper
 # files ("0 0 N" when there is nothing to keep, "? 0 0" when the worktree could not
 # be fully listed). discarded_count counts the unversioned entries removing the
-# worktree would delete: build output, files the IDE writes again, copies identical to the main repo.
+# worktree would delete: build output, files the IDE writes again, accepted losses, copies identical to the main repo.
 # Usage: worktree_keeper_summary <worktree_path> [main_repo_root]
 worktree_keeper_summary() {
     local worktree_path="$1"
