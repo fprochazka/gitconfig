@@ -60,7 +60,8 @@ the last Claude Code session activity in it or below it. A signal that cannot be
 read counts as touched just now. A checkout that is the working directory, the
 launch directory or the git worktree root of a running Claude Code session (by
 `cc-session-tools list-active`) is skipped; without cc-session-tools only the
-transcript check applies, with a warning. Uncommitted changes do not matter,
+transcript check applies, with a warning, and when it fails or prints no valid
+list, nothing is removed. Uncommitted changes do not matter,
 since only ignored directories are removed.
 
 Never removed: a directory that is tracked or holds a tracked file, one that
@@ -211,7 +212,9 @@ load_session_paths() {
     fi
     local json paths path
     json=$(cc-session-tools list-active --json) || die "cc-session-tools list-active failed; refusing to guess which checkouts running sessions use"
-    paths=$(jq -r '.[] | (.cwd, .launch_cwd, .git_worktree_root) | select(type == "string" and . != "")' <<< "$json") \
+    # Only one complete list is an answer: no output does not mean that no session runs
+    paths=$(jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end
+        | (.cwd, .launch_cwd, .git_worktree_root) | select(type == "string" and . != "")' <<< "$json") \
         || die "Cannot read the output of cc-session-tools list-active; refusing to guess which checkouts running sessions use"
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue

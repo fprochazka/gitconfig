@@ -103,6 +103,27 @@ check "stays: a folder of a checkout a session started in meanwhile" changed_mea
 check "... because of the session" grep -q "a running Claude Code session works in it" "$FIXTURES/log"
 cp "$FIXTURES/no-sessions" "$FIXTURES/stubs/cc-session-tools"
 
+# Without a usable answer about running sessions nothing goes; an empty list is one
+answer="$FIXTURES/answer"
+new_repo "$answer"
+# Usage: clean_with_answer <exit status> <output of cc-session-tools>
+clean_with_answer() {
+    printf '%s' "$2" > "$FIXTURES/answer-text"
+    printf '#!/bin/sh\ncat "%s"\nexit %s\n' "$FIXTURES/answer-text" "$1" > "$FIXTURES/stubs/cc-session-tools"
+    put "$answer/dist/file"
+    age "$answer"
+    (cd "$answer" && git-worktree-clean-builds --apply) > "$FIXTURES/log" 2>&1 && status=0 || status=$?
+}
+for text in "" $'\n' "no json" '[{"cwd": ' '{}' 'null' '[] []' '[1]'; do
+    clean_with_answer 0 "$text"
+    check "stays, and the run fails: cc-session-tools prints $(printf '%q' "$text")" test "$status" -ne 0 -a -e "$answer/dist/file"
+done
+clean_with_answer 1 "[]"
+check "stays, and the run fails: cc-session-tools fails" test "$status" -ne 0 -a -e "$answer/dist/file"
+clean_with_answer 0 "[]"
+check "goes: cc-session-tools prints an empty list" test "$status" -eq 0 -a ! -e "$answer/dist"
+cp "$FIXTURES/no-sessions" "$FIXTURES/stubs/cc-session-tools"
+
 magic="$FIXTURES/magic"
 new_repo "$magic"
 put "$magic/.gitignore" /build/
